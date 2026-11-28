@@ -515,6 +515,20 @@ pub struct SignedQuotesYml {
     /// matters most.
     #[serde(default)]
     pub mark_grid_ceil_bps: Option<f64>,
+    /// Cap, in milliseconds, on how far the issued `sourceTs` may trail the
+    /// NEWEST lane the build could observe. Absent = off (today's behaviour).
+    ///
+    /// The stamp is `min(observed_ms)` over every lane in the build, so one
+    /// slow lane pins it: 1 s-cadence feeds (MUSD, USDAT) held `sourceTs`
+    /// 187-274 ms old live while providers lagged 25 ms, which is what makes
+    /// cosign answer `ts_regressed` in the thousands per seat and the
+    /// full-catalog fetch 503 5-20 % of the time. With a cap the builder
+    /// drops OPTIONAL lanes older than `newest - cap` and rebuilds through the
+    /// same path it already uses for a lagging `last_source_ts`; a required
+    /// lane under the floor still wins (nothing is dropped, the stamp stands).
+    /// Roll at 150-250 ms, never below one provider poll.
+    #[serde(default)]
+    pub stamp_cap_ms: Option<u64>,
     /// Multi-timeframe σ legs, in MINUTES, with optional per-leg weights.
     /// Default 1 h / 24 h / 7 d, INVERSE-VARIANCE-weighted (weights = bar
     /// counts).

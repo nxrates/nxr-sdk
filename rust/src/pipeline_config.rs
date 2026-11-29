@@ -331,6 +331,22 @@ fn default_leader_fresh_ms() -> u64 {
     400
 }
 
+/// [`SignedQuotesYml::relay_fallback`]. Absent or `enabled: false` = today: no relay sent, kept or
+/// served, and `/v1/quote/signed/relay` 404s. On (packedP8 wire 3 domains only): this seat pushes
+/// its quorum blob to every peer, keeps peers' verified blobs, and when its own cosign round loses
+/// the slot race serves a rival's held blob instead of a 503. `leader_proposes` implies it.
+/// Only helps when the rival seat runs it too: arm every seat of a roster in one window.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RelayFallbackYml {
+    #[serde(default)]
+    pub enabled: bool,
+    /// A held peer blob is kept and served only while its sourceTs is at most this old (and inside
+    /// its own `blobMaxAgeMs`). Ignored while `leader_proposes` is on (its `fresh_ms` wins).
+    #[serde(default = "default_leader_fresh_ms")]
+    pub fresh_ms: u64,
+}
+
 /// [`SignedQuotesYml::cosign_compat`]: the previous image's commitments, accepted until `until_ms`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -590,6 +606,10 @@ pub struct SignedQuotesYml {
     /// every cache miss, exactly as before.
     #[serde(default)]
     pub leader_proposes: Option<LeaderProposesYml>,
+    /// Cosign-loss relay fallback ([`RelayFallbackYml`]). Absent = off. An old image refuses the key:
+    /// set it only once every seat runs an image that knows it.
+    #[serde(default)]
+    pub relay_fallback: Option<RelayFallbackYml>,
     /// Confidence horizon in seconds per feed class (conf ∝ σ·sqrt(horizon)); a class absent here keeps
     /// 30. Only `volatile` (non-pegged crypto-wire pairs, `metal_backed` bases excluded) is a known key;
     /// any other key, or a value outside (0, 300], is refused at boot (signed.rs). Cosign does not

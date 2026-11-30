@@ -121,9 +121,9 @@ pub const FLAG_CONF_FRESHNESS: u8 = 0b0000_1000;
 /// 2. `FLAG_CONF_FRESHNESS` set → legacy freshness fraction `byte / 255`
 ///    (historical records written before the cutover, and replay of them).
 /// 3. neither                   → legacy active-provider COUNT (raw integer).
-///    This is what `series-factory::resample_idx` deliberately leaves on healed /
-///    resampled rows: it cannot recompute decay state, so it never fabricates a
-///    marker. Consumers MUST treat this state as "no liveness metadata" and, on a
+///    This is what offline rewrites (heal, the retired `resample_idx`) leave on
+///    the rows they rewrote: they cannot recompute decay state, so they never
+///    fabricate a marker. Consumers MUST treat this state as "no liveness metadata" and, on a
 ///    money path, fail CLOSED.
 ///
 /// ⚠ NUMERIC COLLISION, BY CONSTRUCTION SAFE: 0x40 is also
@@ -1060,6 +1060,54 @@ pub fn write_shard_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 // IdxShardWriter — live, delta-gated, self-rotating .idx writer
 // ─────────────────────────────────────────────────────────────────────────
 
+/// The `.idx` delta-gate. A record is kept when its market state (bid, ask,
+/// vbid, vask, ci) differs from the last kept one, or when forced (first record
+/// of a day, gate off). An unchanged one becomes a liveness sentinel (a copy with
+/// [`FLAG_HEARTBEAT_SENTINEL`]) once [`SENTINEL_INTERVAL_MS`] passed since the
+/// last kept record, so an audit can tell a quiet market from an outage.
+/// Per-cycle metadata (tick_count, confidence, accepted, rejected) is not
+/// market state: bars rebuilt from `.idx` need every volume and ci change, and
+/// nothing else. ONE rule for the live writer and the offline downsampler.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeltaGate {
+    last: Option<(f64, f64, u32, u32, u16)>,
+    last_written_ts: i64,
+}
+
+impl DeltaGate {
+    fn state(rec: &IndexRecord) -> (f64, f64, u32, u32, u16) {
+        let i = rec.index;
+        (i.bid, i.ask, i.vbid, i.vask, i.ci)
+    }
+
+    /// What to write for `rec`: itself, a sentinel copy, or nothing. Pure;
+    /// [`commit`](Self::commit) what was actually written.
+    pub fn decide(&self, rec: &IndexRecord, force: bool) -> Option<IndexRecord> {
+        match self.last {
+            Some(last) if !force && last == Self::state(rec) => (rec.shard_ts_ms()
+                - self.last_written_ts
+                >= SENTINEL_INTERVAL_MS)
+                .then(|| {
+                    let mut s = *rec;
+                    s.index.flags |= FLAG_HEARTBEAT_SENTINEL;
+                    s
+                }),
+            _ => Some(*rec),
+        }
+    }
+
+    /// `written` reached disk: it is the baseline now.
+    pub fn commit(&mut self, written: &IndexRecord) {
+        self.last = Some(Self::state(written));
+        self.last_written_ts = written.shard_ts_ms();
+    }
+
+    /// ts of the last kept record, `None` before the first.
+    pub fn last_written_ts(&self) -> Option<i64> {
+        self.last.map(|_| self.last_written_ts)
+    }
+}
+
 /// Append-only writer for the canonical `indexes/<id>/<date>.idx` layout.
 ///
 /// - Self-rotates at UTC midnight (the shard is chosen by the record's ts).
@@ -1088,24 +1136,9 @@ pub struct IdxShardWriter {
     /// API reader uses `list_shards`, not the manifest, so it is optional for
     /// serving; a manifest can be rebuilt cheaply in one pass afterward.
     manifest: bool,
-    have_last: bool,
-    // Full market-state tuple of the last written record. A tick is dropped
-    // ONLY when ALL of these are identical to the previous (a truly redundant
-    // observation) — so volume / confidence-interval changes are never lost.
-    // This matters because bars (s10/renko, carrying realized_var, OFI,
-    // vbid/vask, avg_ci) are rebuilt FROM the .idx by the *-from-idx tools;
-    // gating on price alone would corrupt their microstructure aggregates.
-    last_bid: f64,
-    last_ask: f64,
-    last_vbid: u32,
-    last_vask: u32,
-    last_ci: u16,
-    /// ts_ms of the last record we actually wrote (sentinel or otherwise).
-    /// Used by the sentinel rule: if the quote has not changed AND the gap
-    /// since the last write reaches [`SENTINEL_INTERVAL_MS`], emit a sentinel
-    /// row so a downstream gap-detection audit can distinguish "quiet market"
-    /// from "producer outage". (R1 C2)
-    last_written_ts: i64,
+    /// Delta-gate state, seeded from the shard tail so a restart neither
+    /// drops nor duplicates the first post-restart record.
+    delta: DeltaGate,
     /// Cached `[start, end)` epoch-ms window of `cur_date`'s UTC day. A record
     /// whose `ts` falls inside this half-open window is provably same-day, so
     /// the hot path skips the per-record `ts_ms_to_utc_date` chrono conversion
@@ -1220,13 +1253,7 @@ impl IdxShardWriter {
             group_commit: false,
             gate,
             manifest,
-            have_last: false,
-            last_bid: 0.0,
-            last_ask: 0.0,
-            last_vbid: 0,
-            last_vask: 0,
-            last_ci: 0,
-            last_written_ts: 0,
+            delta: DeltaGate::default(),
             // "no cached day" sentinel: forces the first append onto the chrono
             // path, which sets the real window in ensure_shard.
             cur_day_start_ms: i64::MAX,
@@ -1250,17 +1277,9 @@ impl IdxShardWriter {
             self.cur_date = Some(*date);
             let recs = read_shard_tail::<IndexRecord>(path, TAIL_SEED_RECORDS)?;
             if let Some(last) = recs.last() {
-                let idx = last.index;
-                self.last_bid = idx.bid;
-                self.last_ask = idx.ask;
-                self.last_vbid = idx.vbid;
-                self.last_vask = idx.vask;
-                self.last_ci = idx.ci;
-                self.have_last = true;
-                // Seed the sentinel-gap clock from the tail's ts so a same-
-                // session restart does not emit a spurious immediate sentinel
-                // (or hide an outage by resetting to 0).
-                self.last_written_ts = last.shard_ts_ms();
+                // Seeds the sentinel-gap clock too, so a same-session restart
+                // neither emits a spurious immediate sentinel nor hides an outage.
+                self.delta.commit(last);
             }
         }
         Ok(())
@@ -1402,70 +1421,27 @@ impl IdxShardWriter {
             );
             return Ok(false);
         }
-        if self.have_last && !new_day && ts < self.last_written_ts {
+        if let Some(last) = self.delta.last_written_ts()
+            && !new_day
+            && ts < last
+        {
             tracing::warn!(
                 ts,
-                last = self.last_written_ts,
+                last,
                 "IdxShardWriter: dropped out-of-order record"
             );
             return Ok(false);
         }
-        // Copy market fields out of the packed body before comparing (no refs).
-        // A record is redundant ONLY if the WHOLE market observation repeats:
-        // price (bid/ask) AND volume (vbid/vask) AND confidence interval (ci).
-        // Any change is new information (it feeds downstream bar microstructure),
-        // so it is kept. Per-cycle metadata (tick_count/confidence/accepted/
-        // rejected) is intentionally NOT part of the identity — it churns every
-        // cycle and is not a market observation. Read fields via `addr_of!` to
-        // avoid copying the whole 40B Index body out of the packed record.
-        let bid = unsafe { core::ptr::addr_of!(rec.index.bid).read_unaligned() };
-        let ask = unsafe { core::ptr::addr_of!(rec.index.ask).read_unaligned() };
-        let vbid = unsafe { core::ptr::addr_of!(rec.index.vbid).read_unaligned() };
-        let vask = unsafe { core::ptr::addr_of!(rec.index.vask).read_unaligned() };
-        let ci = unsafe { core::ptr::addr_of!(rec.index.ci).read_unaligned() };
-        let changed = !self.have_last
-            || bid != self.last_bid
-            || ask != self.last_ask
-            || vbid != self.last_vbid
-            || vask != self.last_vask
-            || ci != self.last_ci;
-
-        if !self.gate || changed || new_day {
-            // Resolve the shard date: fast path supplied `Some(cur_date)`; the
-            // chrono path supplied `Some(d)`. The `unwrap_or_else` is a
-            // never-taken defensive fallback (date is always Some by here).
-            let d = *date.get_or_insert_with(|| ts_ms_to_utc_date(ts));
-            self.ensure_shard(d)?;
-            self.log.as_mut().unwrap().append(rec)?;
-            self.last_bid = bid;
-            self.last_ask = ask;
-            self.last_vbid = vbid;
-            self.last_vask = vask;
-            self.last_ci = ci;
-            self.have_last = true;
-            self.last_written_ts = ts;
-            return Ok(true);
-        }
-
-        // Quote unchanged. If enough wall-clock has elapsed since the last
-        // on-disk write, emit a liveness sentinel so the audit can tell quiet
-        // markets apart from producer outages.
-        if self.have_last && ts - self.last_written_ts >= SENTINEL_INTERVAL_MS {
-            let mut sentinel = *rec;
-            sentinel.index.flags |= FLAG_HEARTBEAT_SENTINEL;
-            let d = *date.get_or_insert_with(|| ts_ms_to_utc_date(ts));
-            self.ensure_shard(d)?;
-            self.log.as_mut().unwrap().append(&sentinel)?;
-            // Do NOT update last_{bid,ask,...} — those track the last real
-            // market state, and a sentinel by definition carries the same
-            // state. Only the wall-clock cursor advances.
-            self.last_written_ts = ts;
-            return Ok(true);
-        }
-
-        // Truly redundant observation: dropped (no real quote change, and the
-        // sentinel cadence has not yet elapsed).
-        Ok(false)
+        let Some(out) = self.delta.decide(rec, !self.gate || new_day) else {
+            return Ok(false);
+        };
+        // Resolve the shard date: fast path supplied `Some(cur_date)`; the
+        // chrono path supplied `Some(d)`.
+        let d = *date.get_or_insert_with(|| ts_ms_to_utc_date(ts));
+        self.ensure_shard(d)?;
+        self.log.as_mut().unwrap().append(&out)?;
+        self.delta.commit(&out);
+        Ok(true)
     }
 
     /// Force durability of the current shard and refresh its manifest entry.

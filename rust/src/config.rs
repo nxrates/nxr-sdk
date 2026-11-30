@@ -23,12 +23,17 @@ pub struct NxrConfig {
     /// TCP port the aggregator listens on for MITCH frames from provider forwarders
     pub listen_port: u16,
     /// Aggregation cycle interval in milliseconds (default: 200 = 5 Hz): the
-    /// persisted row spacing (`.idx`, bars, backfill parity).
+    /// row spacing (kernels, learners, signed `snapshots`).
     pub aggregation_interval_ms: u64,
     /// Aggregation tick (`network.signing_interval_ms`, YAML only): a divisor of
     /// `aggregation_interval_ms`. Off-row ticks refresh the signed view only and
     /// persist nothing. Absent ⇒ `aggregation_interval_ms` (one grid).
     pub signing_interval_ms: u64,
+    /// Stored cadence (`network.storage_interval_ms`, YAML only): `.idx`, bars
+    /// and the live tail keep one row per this many ms, a multiple of
+    /// `aggregation_interval_ms`; the live path keeps the row rate. Absent ⇒
+    /// the smallest multiple of the row spacing ≥ [`DEFAULT_STORAGE_INTERVAL_MS`].
+    pub storage_interval_ms: u64,
     /// Duration in ms after which a quote is considered stale (weight decays to zero)
     pub stale_threshold_ms: u64,
     /// TDWAP per-provider decay-weight recompute cadence, in ms. The throttle
@@ -102,7 +107,7 @@ impl NxrConfig {
         let bars_dir = env_or("NXR_DATA_BARS", &format!("{}/bars", data_root));
         let indexes_dir = env_or("NXR_DATA_INDEXES", &format!("{}/indexes", data_root));
         let config_dir = config_dir();
-        let (aggregation_interval_ms, signing_interval_ms) = resolve_intervals_ms(hint);
+        let (aggregation_interval_ms, signing_interval_ms, storage_interval_ms) = resolve_intervals_ms(hint);
         let ticker_params_path = env_or(
             "NXR_TICKER_PARAMS_PATH",
             &format!("{}/ticker-params.json", config_dir),
@@ -123,6 +128,7 @@ impl NxrConfig {
             // boot (drift is fatal, never silent).
             aggregation_interval_ms,
             signing_interval_ms,
+            storage_interval_ms,
             stale_threshold_ms: env_or("NXR_STALE_THRESHOLD_MS", "10000")
                 .parse()
                 .unwrap_or(10000),
@@ -289,7 +295,7 @@ pub const DEFAULT_AGGREGATION_INTERVAL_MS: u64 = 200;
 /// two unlinked representations is exactly the split-brain that built backfill
 /// `.idx` at 2× live density → renko bpd ratio-of-two. Failing fast at boot is
 /// strictly better than shipping a divergent series.
-fn resolve_intervals_ms(hint: crate::pipeline_config::ConfigHint) -> (u64, u64) {
+fn resolve_intervals_ms(hint: crate::pipeline_config::ConfigHint) -> (u64, u64, u64) {
     use crate::pipeline_config::PipelineYml;
 
     let env_val: Option<u64> = env_opt("NXR_AGGREGATION_INTERVAL_MS");
@@ -298,7 +304,32 @@ fn resolve_intervals_ms(hint: crate::pipeline_config::ConfigHint) -> (u64, u64) 
         env_val,
         net.as_ref().and_then(|n| n.aggregation_interval_ms),
     );
-    (agg, check_signing_interval_ms(net.and_then(|n| n.signing_interval_ms), agg))
+    let storage = check_storage_interval_ms(net.as_ref().and_then(|n| n.storage_interval_ms), agg);
+    (agg, check_signing_interval_ms(net.and_then(|n| n.signing_interval_ms), agg), storage)
+}
+
+/// Stored cadence when `network.storage_interval_ms` is absent (owner
+/// 2026-11-30: rows may run faster, history is kept at 200 ms at most).
+pub const DEFAULT_STORAGE_INTERVAL_MS: u64 = 200;
+
+/// `s` is a valid `network.storage_interval_ms` for row spacing `agg`.
+pub fn storage_interval_valid(s: u64, agg: u64) -> bool {
+    agg > 0 && s >= agg && s.is_multiple_of(agg)
+}
+
+/// `network.storage_interval_ms` against the row spacing. Absent ⇒ the
+/// smallest multiple of `agg` ≥ [`DEFAULT_STORAGE_INTERVAL_MS`]. PANICS unless
+/// a multiple of `agg`: a stored row must be a row, or `.idx` and the bars
+/// built from it would carry values no row ever held.
+pub fn check_storage_interval_ms(storage: Option<u64>, agg: u64) -> u64 {
+    match storage {
+        None => DEFAULT_STORAGE_INTERVAL_MS.div_ceil(agg.max(1)) * agg.max(1),
+        Some(s) if storage_interval_valid(s, agg) => s,
+        Some(s) => panic!(
+            "network.storage_interval_ms={s} must be a multiple of \
+             network.aggregation_interval_ms={agg}"
+        ),
+    }
 }
 
 /// `s` is a valid `network.signing_interval_ms` for row spacing `agg`.
@@ -404,6 +435,21 @@ mod tests {
         assert_eq!(split_sink_hosts("::1", 40010).0, ("::1".into(), 40010));
         // Empty/degenerate input keeps the raw host + default port (old path).
         assert_eq!(split_sink_hosts("", 40010).0, ("".into(), 40010));
+    }
+
+    #[test]
+    fn storage_interval_is_a_multiple_of_the_row_spacing() {
+        assert_eq!(check_storage_interval_ms(None, 50), 200, "absent = 200 ms over fast rows");
+        assert_eq!(check_storage_interval_ms(None, 200), 200);
+        assert_eq!(check_storage_interval_ms(None, 300), 300, "absent never stores below a row");
+        assert_eq!(check_storage_interval_ms(None, 1000), 1000);
+        assert_eq!(check_storage_interval_ms(Some(200), 50), 200);
+        assert_eq!(check_storage_interval_ms(Some(50), 50), 50, "= rows: unsplit");
+        assert_eq!(check_storage_interval_ms(Some(1000), 100), 1000);
+        for bad in [0, 25, 175, 210] {
+            let r = std::panic::catch_unwind(|| check_storage_interval_ms(Some(bad), 50));
+            assert!(r.is_err(), "{bad} ms must not boot over 50 ms rows");
+        }
     }
 
     #[test]

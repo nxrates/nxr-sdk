@@ -159,9 +159,12 @@ class TickerDetail:
 class TickersDetailResponse:
     """Typed wrapper around the ``/v1/tickers/detail`` payload."""
 
+    #: Stored ``.idx`` row spacing (ms): the cadence of history.
     idx_aggregation_ms: int
     count: int
     tickers: List[TickerDetail] = field(default_factory=list)
+    #: Live row spacing (ms): the stream and signed quotes. 0 from an older server.
+    live_aggregation_ms: int = 0
     #: Original parsed JSON, kept for power users who want the raw dict.
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -169,6 +172,7 @@ class TickersDetailResponse:
     def from_dict(cls, d: dict[str, Any]) -> "TickersDetailResponse":
         return cls(
             idx_aggregation_ms=int(d.get("idx_aggregation_ms", 0)),
+            live_aggregation_ms=int(d.get("live_aggregation_ms", 0)),
             count=int(d.get("count", 0)),
             tickers=[TickerDetail.from_dict(t) for t in d.get("tickers", []) or []],
             raw=d,

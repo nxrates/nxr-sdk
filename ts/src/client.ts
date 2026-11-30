@@ -330,11 +330,13 @@ export class NxrClient {
 
   private toDetail(raw: {
     idx_aggregation_ms: number;
+    live_aggregation_ms?: number;
     count: number;
     tickers: Array<Omit<TickerDetail, 'ticker_id'> & { ticker_id: number | string }>;
   }): TickersDetailResponse {
     return {
       idx_aggregation_ms: raw.idx_aggregation_ms,
+      live_aggregation_ms: raw.live_aggregation_ms ?? 0,
       count: raw.count,
       tickers: raw.tickers.map((r) => ({ ...r, ticker_id: BigInt(r.ticker_id) })),
     };
@@ -368,7 +370,7 @@ export class NxrClient {
    * Unresolvable entries are omitted from the reply.
    */
   async tickersDetailFor(syms: Sym[]): Promise<TickersDetailResponse> {
-    if (syms.length === 0) return { idx_aggregation_ms: 0, count: 0, tickers: [] };
+    if (syms.length === 0) return { idx_aggregation_ms: 0, live_aggregation_ms: 0, count: 0, tickers: [] };
     type RawRow = Omit<TickerDetail, 'ticker_id'> & { ticker_id: number | string };
     type Raw = Omit<TickersDetailResponse, 'tickers'> & { tickers: RawRow[] };
     const csv = syms.map((s) => urlSym(s)).join(',');

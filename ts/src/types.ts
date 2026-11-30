@@ -237,8 +237,10 @@ export interface TickerDetail {
 
 /** `/v1/tickers/detail` response wrapper. */
 export interface TickersDetailResponse {
-  /** Aggregator cycle interval (ms). */
+  /** Stored `.idx` row spacing (ms): the cadence of history. */
   idx_aggregation_ms: number;
+  /** Live row spacing (ms): the stream and signed quotes. 0 from an older server. */
+  live_aggregation_ms: number;
   /** Total number of tickers (native + synth). */
   count: number;
   /** One row per ticker. */

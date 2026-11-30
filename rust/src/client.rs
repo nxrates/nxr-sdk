@@ -171,7 +171,12 @@ pub struct TickerDetail {
 /// `/v1/tickers/detail` response wrapper.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TickersDetailResponse {
+    /// Stored `.idx` row spacing (ms): the cadence of history.
     pub idx_aggregation_ms: u64,
+    /// Live row spacing (ms): the cadence of the stream and signed quotes.
+    /// 0 from a server older than the field.
+    #[serde(default)]
+    pub live_aggregation_ms: u64,
     pub count: usize,
     pub tickers: Vec<TickerDetail>,
 }
@@ -474,6 +479,7 @@ impl NxrClient {
         if syms.is_empty() {
             return Ok(TickersDetailResponse {
                 idx_aggregation_ms: 0,
+                live_aggregation_ms: 0,
                 count: 0,
                 tickers: vec![],
             });

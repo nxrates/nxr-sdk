@@ -2083,6 +2083,9 @@ pub struct NetworkYml {
     /// See `NxrConfig::signing_interval_ms`.
     #[serde(default)]
     pub signing_interval_ms: Option<u64>,
+    /// See `NxrConfig::storage_interval_ms`.
+    #[serde(default)]
+    pub storage_interval_ms: Option<u64>,
     #[serde(default)]
     pub stale_threshold_ms: Option<u64>,
     #[serde(default)]

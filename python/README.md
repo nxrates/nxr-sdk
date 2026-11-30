@@ -83,9 +83,10 @@ asyncio.run(consume())
 ```python
 @dataclass
 class TickersDetailResponse:
-    idx_aggregation_ms: int
+    idx_aggregation_ms: int   # stored .idx spacing (history)
     count: int
     tickers: list[TickerDetail]
+    live_aggregation_ms: int  # live row spacing (stream, signed quotes)
     raw: dict           # original parsed JSON
     def by_ticker(s): ...
 

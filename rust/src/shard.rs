@@ -1032,7 +1032,9 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Atomic shard write: write `bytes` to `<path>.tmp` → fsync → rename → path.
+/// Atomic shard write: write `bytes` to `<path>.tmp` → fsync → rename → fsync
+/// the directory. Any fsync error is returned: a caller about to drop the only
+/// other copy (an in-place rewrite) must learn that these bytes are not durable.
 /// For one-shot writers (migration / backfill); the live writer uses
 /// [`IdxShardWriter`] which appends incrementally.
 pub fn write_shard_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1049,11 +1051,22 @@ pub fn write_shard_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         let mut f = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(bytes)?;
-        let _ = f.sync_data();
+        f.sync_data().with_context(|| format!("fsync {}", tmp.display()))?;
     }
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    fsync_parent(path)
+}
+
+/// fsync `path`'s directory so a rename into it survives a crash.
+pub fn fsync_parent(path: &Path) -> Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("fsync dir {}", dir.display()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1136,6 +1149,11 @@ pub struct IdxShardWriter {
     /// API reader uses `list_shards`, not the manifest, so it is optional for
     /// serving; a manifest can be rebuilt cheaply in one pass afterward.
     manifest: bool,
+    /// [`set_defer_rotation`](Self::set_defer_rotation): a rotation parks the
+    /// closed day's log here instead of syncing and hashing it inline.
+    defer_rotation: bool,
+    /// The closed day and its still-open log, for [`finish_rotation`](Self::finish_rotation).
+    retired: Option<(NaiveDate, AppendLog<IndexRecord>)>,
     /// Delta-gate state, seeded from the shard tail so a restart neither
     /// drops nor duplicates the first post-restart record.
     delta: DeltaGate,
@@ -1253,6 +1271,8 @@ impl IdxShardWriter {
             group_commit: false,
             gate,
             manifest,
+            defer_rotation: false,
+            retired: None,
             delta: DeltaGate::default(),
             // "no cached day" sentinel: forces the first append onto the chrono
             // path, which sets the real window in ensure_shard.
@@ -1297,13 +1317,21 @@ impl IdxShardWriter {
         if let Some(prev) = self.cur_date
             && prev != date
         {
-            // Drop the old log first so its fdatasync runs and the file is
-            // complete before we hash it.
-            self.log = None;
-            if self.manifest
-                && let Err(e) = self.finalize_manifest(prev)
+            if self.defer_rotation
+                && let Some(log) = self.log.take()
             {
-                tracing::warn!(err = %e, "shard manifest finalize failed");
+                // A day still parked (two rotations before a finish) closes now.
+                self.finish_rotation();
+                self.retired = Some((prev, log));
+            } else {
+                // Drop the old log first so its fdatasync runs and the file is
+                // complete before we hash it.
+                self.log = None;
+                if self.manifest
+                    && let Err(e) = self.finalize_manifest(prev)
+                {
+                    tracing::warn!(err = %e, "shard manifest finalize failed");
+                }
             }
         }
         let path = shard_path(&self.dir, date, "idx");
@@ -1363,6 +1391,9 @@ impl IdxShardWriter {
     /// sweeper calls this before its filesystem-wide barrier.
     pub fn flush_buffers(&mut self) {
         if let Some(log) = self.log.as_mut() {
+            let _ = log.flush_buffer_only();
+        }
+        if let Some((_, log)) = self.retired.as_mut() {
             let _ = log.flush_buffer_only();
         }
     }
@@ -1444,8 +1475,37 @@ impl IdxShardWriter {
         Ok(true)
     }
 
+    /// Rotation leaves the closed day's sync and manifest hash to
+    /// [`finish_rotation`](Self::finish_rotation), so a live writer thread can
+    /// run them when its queue is calm instead of at every ticker's first
+    /// post-midnight record (the hash reads the whole closed day).
+    pub fn set_defer_rotation(&mut self) {
+        self.defer_rotation = true;
+    }
+
+    /// A closed day is parked for [`finish_rotation`](Self::finish_rotation).
+    pub fn rotation_pending(&self) -> bool {
+        self.retired.is_some()
+    }
+
+    /// Sync the parked day's log and refresh its manifest entry. `true` when
+    /// one was parked.
+    pub fn finish_rotation(&mut self) -> bool {
+        let Some((date, log)) = self.retired.take() else {
+            return false;
+        };
+        drop(log);
+        if self.manifest
+            && let Err(e) = self.finalize_manifest(date)
+        {
+            tracing::warn!(err = %e, "shard manifest finalize failed");
+        }
+        true
+    }
+
     /// Force durability of the current shard and refresh its manifest entry.
     pub fn flush(&mut self) -> Result<()> {
+        self.finish_rotation();
         if let Some(log) = self.log.as_mut() {
             log.flush()?;
         }
@@ -1483,6 +1543,7 @@ impl Drop for IdxShardWriter {
         // refresh per rotation for O(n²) fsync churn reasons; honouring that
         // ON DROP too means a cleanly-finishing migration does not pay the
         // O(n*shards) hash bill it explicitly opted out of.
+        self.finish_rotation();
         if let Some(date) = self.cur_date {
             // Drop the log to fdatasync, then optionally hash.
             self.log = None;
@@ -1790,6 +1851,37 @@ mod tests {
             .unwrap()
             .and_utc()
             .timestamp_millis()
+    }
+
+    /// Deferred rotation: the first record of a new day appends without the
+    /// closed day's sync and hash; `finish_rotation` (or Drop) writes its
+    /// manifest entry, the same entry an inline rotation writes.
+    #[test]
+    fn deferred_rotation_finishes_off_the_append() {
+        let root = std::env::temp_dir().join(format!("nxr_shard_defer_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let t0 = t_recent_day_start();
+        let id = t(705);
+        let dir = idx_dir(&root, id);
+        let entries = |d: &Path| read_manifest(&manifest_path(d)).unwrap().map(|m| m.shards.len()).unwrap_or(0);
+        {
+            let mut w = IdxShardWriter::open(&root, id, true).unwrap();
+            w.set_defer_rotation();
+            assert!(w.append(&rec(t0, 100.0, 101.0)).unwrap());
+            assert!(w.append(&rec(t0 + 50, 100.5, 101.0)).unwrap());
+            assert!(!w.rotation_pending());
+            assert!(w.append(&rec(t0 + MS_PER_DAY + 10, 101.0, 102.0)).unwrap(), "first of the new day");
+            assert!(w.rotation_pending(), "closed day parked");
+            assert_eq!(entries(&dir), 0, "no hash on the append path");
+            assert!(w.finish_rotation());
+            assert!(!w.finish_rotation(), "one finish per rotation");
+            let m = read_manifest(&manifest_path(&dir)).unwrap().unwrap();
+            assert_eq!((m.shards.len(), m.shards[0].n_records), (1, 2));
+            // A second rotation with nothing finished: Drop closes both days.
+            assert!(w.append(&rec(t0 + MS_PER_DAY + 20, 101.5, 102.0)).unwrap());
+        }
+        assert_eq!(entries(&dir), 2, "Drop finishes the parked day and the open one");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

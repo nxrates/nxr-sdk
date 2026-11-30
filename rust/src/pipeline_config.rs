@@ -1344,6 +1344,36 @@ pub struct SignedFeedYml {
     /// domain with any fine lane is a boot error (signed.rs `check_fine_conf_wire`).
     #[serde(default)]
     pub fine_conf: bool,
+    /// `fine_conf` lanes ONLY: the least confidence (bp) the lane signs, below the 1 bp base
+    /// floor every lane keeps otherwise (tenths reach the store only on a fine lane; a plain
+    /// code still floors at 1 bp). Absent = the 1 bp floor, byte for byte. In [0.1, 1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf_floor_fine_bps: Option<f64>,
+    /// Lag-aware confidence: the signed conf is at least `|mark - venue mid| + add_bps`, the venue
+    /// mid being one on-chain pool's own read; an unread or stale venue signs `stale_bps`
+    /// (fail safe: wider, never narrower). Absent = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_conf: Option<LagConfYml>,
+}
+
+/// `signed_quotes.feeds[].lag_conf`: the venue the mark is held to.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LagConfYml {
+    /// The pool's `chain:dex:locator` key (as `onchain.pools`, lowercase), a leg of the feed's
+    /// base asset.
+    pub venue: String,
+    /// Added to the gap, bp.
+    #[serde(default = "LagConfYml::default_add_bps")]
+    pub add_bps: f64,
+    /// The conf floor while the venue is unread or past its age bound, bp.
+    pub stale_bps: f64,
+}
+
+impl LagConfYml {
+    fn default_add_bps() -> f64 {
+        0.5
+    }
 }
 
 impl SignedFeedYml {
@@ -4226,6 +4256,22 @@ mod tests {
             serde_yml::from_str("{ symbol: ETH-USDC, cosign_tolerance_bps: 5.0, fine_conf: true }")
                 .expect("per-feed fine_conf parses");
         assert!(f.fine_conf);
+        assert!(f.conf_floor_fine_bps.is_none() && f.lag_conf.is_none(), "both default off");
+        let f: SignedFeedYml = serde_yml::from_str(
+            "{ symbol: USDAT-USDC, cosign_tolerance_bps: 5.0, fine_conf: true, conf_floor_fine_bps: 0.5, \
+             lag_conf: { venue: 'monad:curve:0xfd945d71d4e9609a1fab0ae9c30da8088e7aee1e', stale_bps: 2.0 } }",
+        )
+        .expect("conf_floor_fine_bps + lag_conf parse");
+        assert_eq!(f.conf_floor_fine_bps, Some(0.5));
+        let lc = f.lag_conf.expect("lag_conf");
+        assert_eq!((lc.add_bps, lc.stale_bps), (0.5, 2.0), "add_bps defaults to 0.5");
+        assert!(
+            serde_yml::from_str::<SignedFeedYml>(
+                "{ symbol: X-USDC, cosign_tolerance_bps: 5.0, lag_conf: { venue: a, stale_bps: 2, typo: 1 } }"
+            )
+            .is_err(),
+            "lag_conf denies unknown keys"
+        );
         assert_eq!(
             feeds.iter().map(|f| f.symbol.as_str()).collect::<Vec<_>>(),
             vec![

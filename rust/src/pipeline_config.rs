@@ -631,6 +631,11 @@ pub struct SignedQuotesYml {
     /// base listed here (boot-refused otherwise): the floor is never applied without its guard.
     #[serde(default)]
     pub conf_fine_pegged: Vec<String>,
+    /// σ floor (bp per 30 min) for the conf of the `conf_fine_pegged` bases, in place of the pegged prior
+    /// `SIGMA_FLOOR_30M_STABLE` (2 bp). Lowering only: (0, 2]. Absent = 2 bp, byte-identical. The depeg guard
+    /// ignores it while tripped (the σ reverts to the 2 bp prior). Horizon stays 30 s.
+    #[serde(default)]
+    pub conf_fine_sigma_floor_bps_30m: Option<f64>,
     /// Multiplier on the signed σ per feed class (the σ the on-chain stale term, vega term and curve dispersion
     /// read); a class absent here signs 1.0. Only `volatile`; a value outside [0.5, 1] is refused at boot
     /// (signed.rs): it may only shrink the wire σ. Conf, the mark grid and the cosign price tolerance read the
@@ -3892,6 +3897,8 @@ mod tests {
 
         // A longer leg pulls retention up with it, no second knob to forget.
         let long = SignedQuotesYml {
+            conf_fine_pegged: Default::default(),
+            conf_fine_sigma_floor_bps_30m: None,
             sigma_windows_min: Some(crate::mtf::MtfWindows::equal([360u32, 2_880, 17_280])),
             ..base.clone()
         };
@@ -3924,6 +3931,8 @@ mod tests {
         .expect("parse");
         // 20 d leg ⇒ 20 + edge day, i.e. past the old 14-day ceiling.
         let long = SignedQuotesYml {
+            conf_fine_pegged: Default::default(),
+            conf_fine_sigma_floor_bps_30m: None,
             sigma_windows_min: Some(crate::mtf::MtfWindows::equal([360u32, 2_880, 28_800])),
             ..base
         };

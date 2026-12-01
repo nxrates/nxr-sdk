@@ -637,7 +637,7 @@ pub struct SignedQuotesYml {
     /// Calm-market wire σ per feed class: the value is λ in (0, 1], the weight of the long (blended) σ kept as a
     /// floor under the realised short-horizon σ. A class ABSENT here keeps today's wire σ (the default, a rollback
     /// is removing the key). Only `volatile`. The published σ becomes max(σ_short·√1800-basis, λ·σ_long, minSigma),
-    /// with σ_short the realised 1 h vol on 5 m closes, rising at once and falling at most 25 % per refresh.
+    /// with σ_short the realised 1 h vol on 5 m closes, rising at once and falling at most 25 % per 5 m bar (depth 12).
     /// Every seat (proposer and cosigner) must run the same value: a cosigner on the old σ refuses the lower one.
     #[serde(default)]
     pub sigma_calm_class: BTreeMap<String, f64>,

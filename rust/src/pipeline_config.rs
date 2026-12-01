@@ -634,6 +634,13 @@ pub struct SignedQuotesYml {
     /// `conf_volatile_bases` decides which lanes the class holds, so it rolls with it).
     #[serde(default)]
     pub sigma_wire_scale_class: BTreeMap<String, f64>,
+    /// Calm-market wire σ per feed class: the value is λ in (0, 1], the weight of the long (blended) σ kept as a
+    /// floor under the realised short-horizon σ. A class ABSENT here keeps today's wire σ (the default, a rollback
+    /// is removing the key). Only `volatile`. The published σ becomes max(σ_short·√1800-basis, λ·σ_long, minSigma),
+    /// with σ_short the realised 1 h vol on 5 m closes, rising at once and falling at most 25 % per refresh.
+    /// Every seat (proposer and cosigner) must run the same value: a cosigner on the old σ refuses the lower one.
+    #[serde(default)]
+    pub sigma_calm_class: BTreeMap<String, f64>,
     /// ARCHIVE nodes (full history) queried for the σ HISTORY seed beside the
     /// cosign peers, in the same fan-out. Operator config only, never a peer's
     /// or a request's claim, and never a mark source: a cold FLEET has no warm

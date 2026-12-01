@@ -138,6 +138,20 @@ pub struct WeightsFile {
     /// (`PerpLegsYml::eligible`). Optional: absent = no perp pass ran, older cores ignore it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub perp_markets: BTreeMap<String, Vec<PerpMarket>>,
+    /// Robust per-pool in-band depth, USD, keyed like `pool_volumes`
+    /// (`chain:dex:locator`). Published by `nxr-weights` from the 1 h median of the
+    /// poller/obs reads; omitted when empty so blend 0 stays byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pool_depth_usd: BTreeMap<String, f64>,
+    /// Depth-split blend in `[0,1]`: 0 = main's volume-capped pool weights.
+    /// Omitted at 0 so the signed payload is byte-identical to pre-v2.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pool_depth_blend: f64,
+}
+
+/// `skip_serializing_if` helper: the field is absent at blend 0.
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// One perpetual a perp venue lists, as the listing pass read it.
@@ -285,4 +299,30 @@ pub struct ExchangeMeta {
     pub name: String,
     #[serde(default)]
     pub weight: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The v2 keys parse on an image without them (no `deny_unknown_fields`) and are
+    /// omitted when empty/zero, so blend 0 is byte-identical to pre-v2.
+    #[test]
+    fn parses_new_keys_and_omits_them_at_zero() {
+        let body = r#"{
+            "generated_at": "2026-12-01T00:00:00Z",
+            "pool_depth_usd": {"monad:uniswap-v4:0xabc": 1760000.0},
+            "pool_depth_blend": 0.25,
+            "some_future_key": 1
+        }"#;
+        let w: WeightsFile = serde_json::from_str(body).expect("new + unknown keys must parse");
+        assert_eq!(w.pool_depth_usd.get("monad:uniswap-v4:0xabc"), Some(&1_760_000.0));
+        assert_eq!(w.pool_depth_blend, 0.25);
+        let out = serde_json::to_string(&w).unwrap();
+        assert!(out.contains("pool_depth_usd") && out.contains("pool_depth_blend"));
+        let zero = WeightsFile::default();
+        let out = serde_json::to_string(&zero).unwrap();
+        assert!(!out.contains("pool_depth_usd"), "empty map omitted: {out}");
+        assert!(!out.contains("pool_depth_blend"), "zero blend omitted: {out}");
+    }
 }

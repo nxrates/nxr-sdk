@@ -641,6 +641,10 @@ pub struct SignedQuotesYml {
     /// Every seat (proposer and cosigner) must run the same value: a cosigner on the old σ refuses the lower one.
     #[serde(default)]
     pub sigma_calm_class: BTreeMap<String, f64>,
+    /// Tick-noise floor η per feed class, in bp: the per-tick error of a mark, which the calm σ's forming-bar term must
+    /// clear (`move > 3·sqrt(σ²·e/1800 + 2η²)`) before it counts. Only `volatile`; absent = 2 bp.
+    #[serde(default)]
+    pub sigma_tick_noise_bp_class: BTreeMap<String, f64>,
     /// ARCHIVE nodes (full history) queried for the σ HISTORY seed beside the
     /// cosign peers, in the same fan-out. Operator config only, never a peer's
     /// or a request's claim, and never a mark source: a cold FLEET has no warm

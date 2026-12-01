@@ -626,6 +626,11 @@ pub struct SignedQuotesYml {
     /// Only matters with a shortened `conf_horizon_class_s.volatile`; roll fleet-wide with it.
     #[serde(default)]
     pub conf_volatile_bases: Vec<String>,
+    /// Base assets (`USDC`, `USDT`, ...) on which the fine pegged conf floor (`conf_floor_fine_bps`) and the depeg
+    /// guard (signed.rs `peg_depeg_tripped`) apply. Empty = off. Every feed with `conf_floor_fine_bps` must name a
+    /// base listed here (boot-refused otherwise): the floor is never applied without its guard.
+    #[serde(default)]
+    pub conf_fine_pegged: Vec<String>,
     /// Multiplier on the signed σ per feed class (the σ the on-chain stale term, vega term and curve dispersion
     /// read); a class absent here signs 1.0. Only `volatile`; a value outside [0.5, 1] is refused at boot
     /// (signed.rs): it may only shrink the wire σ. Conf, the mark grid and the cosign price tolerance read the

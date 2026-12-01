@@ -1,0 +1,13 @@
+{
+  "generated_at": "2026-12-01T00:00:00Z",
+  "pair_volumes": {"binance": {"BTC/USDT": 1000000.0}},
+  "exchanges": {"binance": {"mitch_id": 101, "name": "binance", "weight": 1.0}},
+  "pool_volumes": {"monad:uniswap-v4:0xabc": {"AUSD/USDC": 883373.0}},
+  "asset_markets": {},
+  "renko_k_per_ticker": {},
+  "calibrated_at": null,
+  "renko_k_staged": {},
+  "staged_run_id": null,
+  "calibration_status": {},
+  "last_run": null
+}

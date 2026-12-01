@@ -1960,6 +1960,10 @@ pub struct ExchangeYml {
     /// REST markets / exchangeInfo endpoint (audit-frozen).
     #[serde(default)]
     pub rest_url: Option<String>,
+    /// Public 24 h ticker endpoints for the weights venue-volume source, in the order the
+    /// venue's parser expects (kraken: AssetPairs then Ticker). Empty = the built-in default.
+    #[serde(default)]
+    pub ticker_24h_urls: Vec<String>,
     /// Per-exchange quote-asset suffix list used by `normalize_symbol`
     /// (suffix-split mode). Was hardcoded in 13 adapters
     /// (`crypto/src/exchange/{binance,bybit,bitget,...}.rs::quote_suffixes`).

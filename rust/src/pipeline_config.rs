@@ -1855,7 +1855,7 @@ impl PipelineYml {
     }
 
     /// Read and parse a pipeline-yaml file from disk. Single source of truth
-    /// for the 6+ `serde_yml::from_str(&fs::read_to_string(p)?)?` callsites
+    /// for the 6+ `serde_yaml::from_str(&fs::read_to_string(p)?)?` callsites
     /// in `series-factory/src/bin/*`. Uses `serde_yml` (the maintained fork);
     /// schema is forward-compatible with serde_yaml-emitted files because
     /// only the `Deserialize` derives are exercised.

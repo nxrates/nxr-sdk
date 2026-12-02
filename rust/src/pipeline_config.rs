@@ -2557,10 +2557,11 @@ pub struct CosignJumpAcceptYml {
     /// Default false: the gate is unchanged.
     #[serde(default)]
     pub enabled: bool,
-    /// Look-back window in ms for the seat's own move. Absent = 10000.
+    /// Look-back window in ms for the seat's own move, the σ-widening input. Absent = 10000. The price allowance
+    /// reads the move over `signed_quotes.cosign_max_skew_ms` instead, so a stopped move gives no allowance.
     #[serde(default)]
     pub window_ms: Option<i64>,
-    /// Ceiling on the extra tolerance, bps. Absent = 500.
+    /// Ceiling on the extra price tolerance, bps. Absent = 150; above 150 is refused.
     #[serde(default)]
     pub cap_bps: Option<f64>,
 }
@@ -2570,8 +2571,8 @@ impl CosignJumpAcceptYml {
     pub fn validate(&self) -> anyhow::Result<()> {
         let w = self.window_ms.unwrap_or(10_000);
         anyhow::ensure!((1..=60_000).contains(&w), "cosign_jump_accept.window_ms must be in [1, 60000]");
-        let c = self.cap_bps.unwrap_or(500.0);
-        anyhow::ensure!(c.is_finite() && c >= 0.0, "cosign_jump_accept.cap_bps must be finite and >= 0");
+        let c = self.cap_bps.unwrap_or(150.0);
+        anyhow::ensure!(c.is_finite() && (0.0..=150.0).contains(&c), "cosign_jump_accept.cap_bps must be in [0, 150]");
         Ok(())
     }
 }

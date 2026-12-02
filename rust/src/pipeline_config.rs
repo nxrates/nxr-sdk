@@ -2672,6 +2672,21 @@ pub struct PerpLegsYml {
     /// Basis learning holds this many seconds either side of each funding print.
     #[serde(default = "perp_funding_freeze_s")]
     pub funding_freeze_s: f64,
+    /// LEAD CLAMP (off by default): a perp deviation past `max_dev_bps` moves the mark by
+    /// `lambda` x `max_dev_bps` (the band, sign kept) instead of 0. A bigger move never gives less lead.
+    #[serde(default)]
+    pub lead_clamp: bool,
+    /// ON-CHAIN DECAY (bp, 0 = off): on-chain (DEX, TWAP-by-construction) legs lose their weight as the
+    /// non-DEX legs and perp legs move by this many bp within 5 s; the weight is 0 at the threshold.
+    #[serde(default)]
+    pub twap_decay_bps: f64,
+    /// The least share of its configured weight an on-chain leg keeps under the decay (0..=1).
+    #[serde(default = "perp_twap_decay_floor")]
+    pub twap_decay_floor: f64,
+}
+
+fn perp_twap_decay_floor() -> f64 {
+    0.3
 }
 
 /// One asset's lead/lag row (`perp_legs.lead_lag.<ASSET>`). Unset fields take the class value.
@@ -2686,6 +2701,10 @@ pub struct PerpLeadYml {
     /// The lead move's deviation band, bps; else `perp_legs.max_dev_bps`. Never above `basis.reset_bps`.
     #[serde(default)]
     pub max_dev_bps: Option<f64>,
+    /// CONFIRMED RE-ADMIT (per asset, off by default): a deviation-held leg whose move is confirmed by a perp venue
+    /// and by a second independent non-perp venue re-enters at once, not after `DEV_READMIT_MS`.
+    #[serde(default)]
+    pub confirmed_readmit: bool,
 }
 
 /// LEAD gate: every `venues` perp group must be fresh (quoted inside the leg horizon), its deviation
@@ -2829,6 +2848,9 @@ impl Default for PerpLegsYml {
             basis: PerpBasisYml::default(),
             max_dev_bps: perp_max_dev_bps(),
             funding_freeze_s: perp_funding_freeze_s(),
+            lead_clamp: false,
+            twap_decay_bps: 0.0,
+            twap_decay_floor: perp_twap_decay_floor(),
         }
     }
 }
@@ -2852,6 +2874,12 @@ impl PerpLegsYml {
         anyhow::ensure!(b.window_h > 0.0 && b.window_h <= 168.0, "perp_legs.basis.window_h outside (0, 168]");
         anyhow::ensure!(fin(b.max_stale_h) && b.max_stale_h > 0.0, "perp_legs.basis.max_stale_h must be > 0");
         anyhow::ensure!(fin(self.funding_freeze_s) && self.funding_freeze_s >= 0.0, "perp_legs.funding_freeze_s must be >= 0");
+        anyhow::ensure!(fin(self.twap_decay_bps) && self.twap_decay_bps >= 0.0, "perp_legs.twap_decay_bps {} must be finite and >= 0", self.twap_decay_bps);
+        anyhow::ensure!(
+            fin(self.twap_decay_floor) && (0.0..=1.0).contains(&self.twap_decay_floor),
+            "perp_legs.twap_decay_floor {} outside [0, 1]",
+            self.twap_decay_floor
+        );
         for (v, f) in &self.lead {
             anyhow::ensure!(self.venues.contains(v), "perp_legs.lead.{v}: not a perp_legs venue");
             anyhow::ensure!(fin(*f) && (0.5..=1.5).contains(f), "perp_legs.lead.{v} {f} outside [0.5, 1.5]");
@@ -2880,6 +2908,11 @@ impl PerpLegsYml {
         );
         anyhow::ensure!(!self.active() || !self.venues.is_empty(), "perp_legs enabled or shadow with no venues");
         Ok(())
+    }
+
+    /// The asset's confirmed re-admit flag (`lead_lag.<ASSET>.confirmed_readmit`), off when unlisted.
+    pub fn confirmed_readmit_of(&self, asset: &str) -> bool {
+        self.lead_lag.get(&asset.to_ascii_uppercase()).is_some_and(|r| r.confirmed_readmit)
     }
 
     /// The asset's lead row resolved: `(lambda, max_share, max_dev_bps)`; unlisted = `(0, class, class)`.
@@ -3411,6 +3444,20 @@ impl Default for BackfillDiskYml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The on-chain decay: a finite, non-negative trigger and a floor in [0, 1]; anything else refuses at boot.
+    #[test]
+    fn twap_decay_bounds_are_validated() {
+        let ok = PerpLegsYml::default();
+        ok.validate().unwrap();
+        let with = |bps: f64, floor: f64| PerpLegsYml { twap_decay_bps: bps, twap_decay_floor: floor, ..PerpLegsYml::default() };
+        with(25.0, 0.3).validate().unwrap();
+        with(0.0, 0.0).validate().unwrap();
+        with(25.0, 1.0).validate().unwrap();
+        for (bps, floor) in [(-1.0, 0.3), (f64::NAN, 0.3), (f64::INFINITY, 0.3), (25.0, 1.5), (25.0, -0.1), (25.0, f64::NAN), (25.0, f64::INFINITY)] {
+            assert!(with(bps, floor).validate().is_err(), "bps {bps} floor {floor} must refuse");
+        }
+    }
 
     /// Per-asset lead/lag: unlisted = 0; overrides resolve; the agree gate needs 2 distinct venues once on.
     #[test]

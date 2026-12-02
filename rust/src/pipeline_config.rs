@@ -681,6 +681,10 @@ pub struct SignedQuotesYml {
     /// Default 5000. Backward bound is `mark_max_age_ms`.
     #[serde(default)]
     pub cosign_max_skew_ms: Option<i64>,
+    /// Move-aware co-sign price tolerance. Absent or `enabled: false` = today's gate, byte for byte.
+    /// Every cosign seat must run the same value (roll all seats in one config push).
+    #[serde(default)]
+    pub cosign_jump_accept: Option<CosignJumpAcceptYml>,
     /// Maximum proposed sourceTs lead over a co-signer's own real provider
     /// observation (ms). Default 250, hard-capped at 500.
     #[serde(default)]
@@ -1851,7 +1855,7 @@ impl PipelineYml {
     }
 
     /// Read and parse a pipeline-yaml file from disk. Single source of truth
-    /// for the 6+ `serde_yaml::from_str(&fs::read_to_string(p)?)?` callsites
+    /// for the 6+ `serde_yml::from_str(&fs::read_to_string(p)?)?` callsites
     /// in `series-factory/src/bin/*`. Uses `serde_yml` (the maintained fork);
     /// schema is forward-compatible with serde_yaml-emitted files because
     /// only the `Deserialize` derives are exercised.
@@ -2542,6 +2546,34 @@ pub struct LegAgeCapYml {
     /// Set it to the asset's signed `cosign_tolerance_bps`.
     #[serde(default)]
     pub shadow_tolerance_bps: Option<f64>,
+}
+
+/// `signed_quotes.cosign_jump_accept`: a proposer price ahead of this seat's own mark in the direction the
+/// seat already sees the market moving may exceed `cosign_tolerance_bps` by up to the move the seat has
+/// observed over `window_ms` (capped at `cap_bps`). Against the move, the tolerance is unchanged.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CosignJumpAcceptYml {
+    /// Default false: the gate is unchanged.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Look-back window in ms for the seat's own move. Absent = 10000.
+    #[serde(default)]
+    pub window_ms: Option<i64>,
+    /// Ceiling on the extra tolerance, bps. Absent = 500.
+    #[serde(default)]
+    pub cap_bps: Option<f64>,
+}
+
+impl CosignJumpAcceptYml {
+    /// Config-load check: a positive window no longer than 60 s, and a finite non-negative cap.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let w = self.window_ms.unwrap_or(10_000);
+        anyhow::ensure!((1..=60_000).contains(&w), "cosign_jump_accept.window_ms must be in [1, 60000]");
+        let c = self.cap_bps.unwrap_or(500.0);
+        anyhow::ensure!(c.is_finite() && c >= 0.0, "cosign_jump_accept.cap_bps must be finite and >= 0");
+        Ok(())
+    }
 }
 
 impl LegAgeCapYml {
@@ -4459,5 +4491,22 @@ lane_map:
         assert!(zero_asset.validate().is_err(), "zero per-asset max age");
         let ok: LegAgeCapYml = serde_yml::from_str("mode: on\nmax_age_ms: 300\nmax_age_ms_by_asset: {BTC: 300}").unwrap();
         assert!(ok.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod cosign_jump_accept_tests {
+    use super::CosignJumpAcceptYml;
+
+    #[test]
+    fn cosign_jump_accept_defaults_off_and_validates_bounds() {
+        let d: CosignJumpAcceptYml = serde_yml::from_str("{}").expect("empty block parses");
+        assert!(!d.enabled, "default off");
+        assert!(d.validate().is_ok());
+        let bad_w: CosignJumpAcceptYml = serde_yml::from_str("enabled: true\nwindow_ms: 0").unwrap();
+        assert!(bad_w.validate().is_err(), "zero window refused");
+        let bad_c: CosignJumpAcceptYml = serde_yml::from_str("enabled: true\ncap_bps: -1").unwrap();
+        assert!(bad_c.validate().is_err(), "negative cap refused");
+        assert!(serde_yml::from_str::<CosignJumpAcceptYml>("enabled: true\nbogus: 1").is_err(), "unknown key refused");
     }
 }

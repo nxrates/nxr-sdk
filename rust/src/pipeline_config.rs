@@ -621,6 +621,13 @@ pub struct SignedQuotesYml {
     /// is refused at boot (signed.rs). Raises a conf, never lowers one. Roll fleet-wide with the horizon.
     #[serde(default)]
     pub conf_floor_bps_class: BTreeMap<String, f64>,
+    /// Minimum signed confidence in bp for lanes whose on-chain encoding is FINE (tenths of a bp;
+    /// [`SignedFeedYml::fine_conf`]), in [0.1, 1.0]; absent keeps the 1 bp base floor byte for byte. A whole-bp
+    /// lane always keeps the 1 bp floor. Only the fine wire path rounds UP to the 0.1 bp step, so a value on a
+    /// tenth is never understated. Because cosign reads a fine code as whole bps rounded UP, a seat on the old
+    /// (absent) value does not refuse a sub-1 bp proposal; the floor may roll with the binary.
+    #[serde(default)]
+    pub conf_fine_floor_bps: Option<f64>,
     /// Extra base assets of the `volatile` conf class beyond `cexs.crypto_majors` (e.g. `MON`): the class is a
     /// positive membership, so a volatile asset no list names stays on the 30 s horizon until it is listed here.
     /// Only matters with a shortened `conf_horizon_class_s.volatile`; roll fleet-wide with it.
@@ -4374,6 +4381,19 @@ mod tests {
             serde_yml::from_str("{ symbol: ETH-USDC, cosign_tolerance_bps: 5.0, fine_conf: true }")
                 .expect("per-feed fine_conf parses");
         assert!(f.fine_conf);
+        // `conf_fine_floor_bps` defaults to None (byte-identical) and parses as a tenth of a bp.
+        let base = |extra: &str| {
+            format!(
+                "oracle: '0x1111111111111111111111111111111111111111'\nchain_id: 1\n\
+                 min_interval_ms: 5\nmark_max_age_ms: 500\nmin_accepted_providers: 1\n\
+                 quorum: 1\npeers: []\nfeeds:\n  - {{ symbol: 'WBTC-USDC', cosign_tolerance_bps: 5.0, fine_conf: true }}\n{extra}"
+            )
+        };
+        let absent: SignedQuotesYml = serde_yml::from_str(&base("")).expect("parse off");
+        assert_eq!(absent.conf_fine_floor_bps, None, "flag off by default");
+        let on: SignedQuotesYml =
+            serde_yml::from_str(&base("conf_fine_floor_bps: 0.3\n")).expect("parse on");
+        assert_eq!(on.conf_fine_floor_bps, Some(0.3));
         assert_eq!(
             feeds.iter().map(|f| f.symbol.as_str()).collect::<Vec<_>>(),
             vec![

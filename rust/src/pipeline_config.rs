@@ -2504,22 +2504,30 @@ pub struct StorageYml {
     /// venue's deepest market. Absent = 0.1.
     #[serde(default)]
     pub multi_market_min_ratio: Option<f64>,
-    /// Leg-age cap on the storage mark (default OFF). When `enabled`, a venue leg whose last
-    /// observation is older than the asset's max age gets weight 0, but only while at least
-    /// `min_sources` fresher legs remain; below that floor the stale legs stay (never fewer than
-    /// `min_sources` legs in the mark). Max age = `max_age_ms_by_asset[asset]`, else `max_age_ms`.
-    /// Every cosign seat must run the same value (roll all seats in one config push).
+    /// Leg-age cap on the storage mark. Default `off`. `shadow` composes the capped mark beside the live
+    /// one and records the delta only (no live or wire change); `on` weights stale legs 0 in the live mark.
+    /// Every cosign seat must run the same `on` value (roll all seats in one config push).
     #[serde(default)]
     pub leg_age_cap: LegAgeCapYml,
 }
 
-/// `storage.leg_age_cap`: the per-asset-class leg age cap. Off unless `enabled: true` and a max age resolves.
+/// `storage.leg_age_cap` mode. `shadow` is the evidence step before `on`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LegAgeCapMode {
+    #[default]
+    Off,
+    Shadow,
+    On,
+}
+
+/// `storage.leg_age_cap`: the per-asset-class leg age cap. Inert unless `mode` is `shadow` or `on` and a max age resolves.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LegAgeCapYml {
-    /// Master flag. Absent or false = no leg is ever dropped (the pre-cap mark, byte for byte).
+    /// `off` (default) = the pre-cap mark, byte for byte. `shadow` = record only. `on` = drop stale legs.
     #[serde(default)]
-    pub enabled: bool,
+    pub mode: LegAgeCapMode,
     /// Default max leg age in ms for assets without an override.
     #[serde(default)]
     pub max_age_ms: Option<f64>,
@@ -2529,6 +2537,10 @@ pub struct LegAgeCapYml {
     /// Stale legs are only dropped while at least this many legs stay fresh. Absent = 3.
     #[serde(default)]
     pub min_sources: Option<usize>,
+    /// Shadow only: |capped - live| above this (bps) counts as a cosign cliff crossing. Absent = 2.
+    /// Set it to the asset's signed `cosign_tolerance_bps`.
+    #[serde(default)]
+    pub shadow_tolerance_bps: Option<f64>,
 }
 
 /// `cexs.storage.perp_reference`.

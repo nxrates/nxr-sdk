@@ -645,6 +645,22 @@ pub struct SignedQuotesYml {
     /// clear (`move > 3·sqrt(σ²·e/1800 + 2η²)`) before it counts. Only `volatile`; absent = 2 bp.
     #[serde(default)]
     pub sigma_tick_noise_bp_class: BTreeMap<String, f64>,
+    /// v15 signed validity horizon (`signed_quotes.validity_horizon`, default off). On: a packedP8 domain on
+    /// wire 14 signs tier-2 segments, one trailing per-lane h byte each (the seconds a stale mark stays free
+    /// on chain, capped by the class ceilings below). Off: segments are the v14 tier as before. Roll every
+    /// COSIGNER seat first: a cosigner refuses a proposed h above its own (`Refusal::Horizon`), and a
+    /// proposer whose h is refused re-proposes that lane at h = 0.
+    #[serde(default)]
+    pub validity_horizon: bool,
+    /// Horizon ceiling (seconds) of the `stable` feed class (pegged lanes). Used only with `validity_horizon`.
+    #[serde(default = "default_validity_hmax_stable_s")]
+    pub validity_hmax_stable_s: u8,
+    /// Horizon ceiling (seconds) of the `major` feed class (crypto majors, `conf_volatile_bases` excluded).
+    #[serde(default = "default_validity_hmax_major_s")]
+    pub validity_hmax_major_s: u8,
+    /// Horizon ceiling (seconds) of the `volatile` feed class.
+    #[serde(default = "default_validity_hmax_volatile_s")]
+    pub validity_hmax_volatile_s: u8,
     /// ARCHIVE nodes (full history) queried for the σ HISTORY seed beside the
     /// cosign peers, in the same fan-out. Operator config only, never a peer's
     /// or a request's claim, and never a mark source: a cold FLEET has no warm
@@ -4394,4 +4410,15 @@ lane_map:
         }
     }
 
+}
+
+/// Starting horizon ceilings per class (s): stables 10, majors 5, volatile 2 (the v15 chain caps: MAX_HMAX 30).
+pub fn default_validity_hmax_stable_s() -> u8 {
+    10
+}
+pub fn default_validity_hmax_major_s() -> u8 {
+    5
+}
+pub fn default_validity_hmax_volatile_s() -> u8 {
+    2
 }

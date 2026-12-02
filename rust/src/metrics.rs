@@ -151,6 +151,18 @@ where
     let _ = STATS_FEEDS.set(Box::new(f));
 }
 
+/// The recorder layout every nxr process installs. `nxr_venue_to_core_ms` (venue -> core hops, per
+/// `venue` x `hop`) gets explicit buckets, so it renders as a histogram with `_bucket` lines and
+/// p50/p90 are computable with `histogram_quantile`. Without them the metric falls back to a summary.
+pub fn recorder_builder() -> PrometheusBuilder {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full("nxr_venue_to_core_ms".into()),
+            &[1.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 150.0, 250.0, 500.0, 1000.0],
+        )
+        .expect("venue to core hop buckets are non-empty")
+}
+
 /// Install the Prometheus recorder and spawn an HTTP server on the given port.
 ///
 /// Returns immediately once the listener is bound; the server runs on a
@@ -158,7 +170,7 @@ where
 /// `metrics::counter!`/`gauge!`/`histogram!` macros anywhere in the process
 /// record into it without any handle threading.
 pub async fn serve(port: u16) -> Result<()> {
-    let handle: PrometheusHandle = PrometheusBuilder::new()
+    let handle: PrometheusHandle = recorder_builder()
         .install_recorder()
         .context("install Prometheus recorder")?;
 
@@ -264,6 +276,19 @@ mod tests {
     /// but idle/off-market session) stays `ok`; silence past the stall goes
     /// `down`. This is the whole HVA contract: market-data silence is NEVER a
     /// restart reason.
+    /// Hop histograms render as real histograms (`_bucket` with `le`), not summaries, on every process.
+    #[test]
+    fn venue_to_core_hops_render_buckets() {
+        let recorder = recorder_builder().build_recorder();
+        let h = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("nxr_venue_to_core_ms", "venue" => "kraken", "hop" => "recv_send").record(42.0);
+        });
+        let out = h.render();
+        assert!(out.contains(r#"nxr_venue_to_core_ms_bucket{venue="kraken",hop="recv_send",le="50"} 1"#), "{out}");
+        assert!(out.contains(r#"le="+Inf""#), "{out}");
+    }
+
     #[test]
     fn transport_health_frames_keep_it_up_silence_does_not() {
         let h = TransportHealth::default();

@@ -2504,6 +2504,31 @@ pub struct StorageYml {
     /// venue's deepest market. Absent = 0.1.
     #[serde(default)]
     pub multi_market_min_ratio: Option<f64>,
+    /// Leg-age cap on the storage mark (default OFF). When `enabled`, a venue leg whose last
+    /// observation is older than the asset's max age gets weight 0, but only while at least
+    /// `min_sources` fresher legs remain; below that floor the stale legs stay (never fewer than
+    /// `min_sources` legs in the mark). Max age = `max_age_ms_by_asset[asset]`, else `max_age_ms`.
+    /// Every cosign seat must run the same value (roll all seats in one config push).
+    #[serde(default)]
+    pub leg_age_cap: LegAgeCapYml,
+}
+
+/// `storage.leg_age_cap`: the per-asset-class leg age cap. Off unless `enabled: true` and a max age resolves.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegAgeCapYml {
+    /// Master flag. Absent or false = no leg is ever dropped (the pre-cap mark, byte for byte).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default max leg age in ms for assets without an override.
+    #[serde(default)]
+    pub max_age_ms: Option<f64>,
+    /// Per base-asset max age in ms (e.g. `BTC: 300`, `ETH: 300` for the hot lanes).
+    #[serde(default)]
+    pub max_age_ms_by_asset: BTreeMap<String, f64>,
+    /// Stale legs are only dropped while at least this many legs stay fresh. Absent = 3.
+    #[serde(default)]
+    pub min_sources: Option<usize>,
 }
 
 /// `cexs.storage.perp_reference`.

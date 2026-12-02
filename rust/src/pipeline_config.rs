@@ -2528,12 +2528,13 @@ pub struct LegAgeCapYml {
     /// `off` (default) = the pre-cap mark, byte for byte. `shadow` = record only. `on` = drop stale legs.
     #[serde(default)]
     pub mode: LegAgeCapMode,
-    /// Default max leg age in ms for assets without an override.
+    /// Default max leg age in whole ms for assets without an override. Integers only: YAML `1.5`,
+    /// negatives and NaN fail at parse. Zero is rejected by [`LegAgeCapYml::validate`].
     #[serde(default)]
-    pub max_age_ms: Option<f64>,
-    /// Per base-asset max age in ms (e.g. `BTC: 300`, `ETH: 300` for the hot lanes).
+    pub max_age_ms: Option<u32>,
+    /// Per base-asset max age in whole ms (e.g. `BTC: 300`, `ETH: 300` for the hot lanes).
     #[serde(default)]
-    pub max_age_ms_by_asset: BTreeMap<String, f64>,
+    pub max_age_ms_by_asset: BTreeMap<String, u32>,
     /// Stale legs are only dropped while at least this many legs stay fresh. Absent = 3.
     #[serde(default)]
     pub min_sources: Option<usize>,
@@ -2541,6 +2542,21 @@ pub struct LegAgeCapYml {
     /// Set it to the asset's signed `cosign_tolerance_bps`.
     #[serde(default)]
     pub shadow_tolerance_bps: Option<f64>,
+}
+
+impl LegAgeCapYml {
+    /// Config-load check beyond the type: no zero ages, no zero `min_sources`, a finite non-negative tolerance.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.max_age_ms != Some(0), "storage.leg_age_cap.max_age_ms must be >= 1 ms");
+        for (asset, ms) in &self.max_age_ms_by_asset {
+            anyhow::ensure!(*ms >= 1, "storage.leg_age_cap.max_age_ms_by_asset[{asset}] must be >= 1 ms");
+        }
+        anyhow::ensure!(self.min_sources != Some(0), "storage.leg_age_cap.min_sources must be >= 1");
+        if let Some(t) = self.shadow_tolerance_bps {
+            anyhow::ensure!(t.is_finite() && t >= 0.0, "storage.leg_age_cap.shadow_tolerance_bps must be finite and >= 0");
+        }
+        Ok(())
+    }
 }
 
 /// `cexs.storage.perp_reference`.
@@ -4431,4 +4447,17 @@ lane_map:
         }
     }
 
+
+    #[test]
+    fn leg_age_cap_rejects_non_integer_negative_and_zero_values() {
+        for bad in ["max_age_ms: 1.5", "max_age_ms: -5", "max_age_ms: .nan", "max_age_ms_by_asset: {BTC: 2.5}", "max_age_ms_by_asset: {BTC: -1}"] {
+            assert!(serde_yml::from_str::<LegAgeCapYml>(bad).is_err(), "must not parse: {bad}");
+        }
+        let zero: LegAgeCapYml = serde_yml::from_str("max_age_ms: 0").unwrap();
+        assert!(zero.validate().is_err(), "zero max age");
+        let zero_asset: LegAgeCapYml = serde_yml::from_str("max_age_ms_by_asset: {BTC: 0}").unwrap();
+        assert!(zero_asset.validate().is_err(), "zero per-asset max age");
+        let ok: LegAgeCapYml = serde_yml::from_str("mode: on\nmax_age_ms: 300\nmax_age_ms_by_asset: {BTC: 300}").unwrap();
+        assert!(ok.validate().is_ok());
+    }
 }

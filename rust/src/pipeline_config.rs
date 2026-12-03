@@ -2714,9 +2714,8 @@ pub struct PerpLeadYml {
     pub confirmed_readmit: bool,
 }
 
-/// LEAD reference: perps never agree in ABSOLUTE LEVEL, so the lead is computed on RETURNS. Each
-/// venue's basis-adjusted return over `lead_window_ms` is compared with the spot mark's return over the
-/// same window, blended by weight (volume/depth), and the lead is `lambda x (blended - spot)`. Bounds
+/// LEAD reference: perps never agree in ABSOLUTE LEVEL, so the lead is the blended basis-adjusted perp
+/// LEVEL minus the spot level, x lambda; RETURNS are only the sigma/outlier screen. Bounds
 /// are dynamic, scaled by the asset's own realized sigma (`K * sigma * sqrt(dt)`): no fixed bp gate.
 /// A gross venue outlier is dropped; the rest must only be coherent within
 /// `max(k_floor * sigma*sqrt(dt), 0.5 * |blend|)`. On breach the farthest venue is dropped (re-checked)

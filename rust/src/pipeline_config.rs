@@ -468,6 +468,62 @@ fn default_true() -> bool {
     true
 }
 
+/// `signed_quotes.velocity_conf`: proposer-side velocity widening of the SIGNED confidence.
+///
+/// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
+/// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
+/// check and the on-chain halt ceiling, plus one σ-divergence-tolerant inflation cap
+/// (`own_conf + k_hi·max(2·own σ_ref, own σ_ref + sigma_tol)·√τ`), so divergence in
+/// the seat-local σ within `sigma_tol` cannot refuse a blob. The proposer clamps its own value
+/// at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`. No determinism is required across seats. Absent =
+/// off, byte-identical.
+///
+/// ROLL ORDER: `SignedQuotesYml` is `deny_unknown_fields`, so an old binary refuses this key at
+/// boot. Put the new binary on every seat first, then add `velocity_conf:` to the config.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VelocityConfYml {
+    /// Master switch. `false` = off, byte-identical (the struct may be present while the key
+    /// rolls fleet-wide).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Z(v,u) base term (calm floor of the velocity multiplier). Default 0.5.
+    #[serde(default)]
+    pub z_c: Option<f64>,
+    /// Z(v,u) slope on `(v − 1)₊`. Default 5.
+    #[serde(default)]
+    pub z_1: Option<f64>,
+    /// Z(v,u) weight on `min(u²τ, 4)` (trend widening, gated on |u|). Default 1.
+    #[serde(default)]
+    pub z_2: Option<f64>,
+    /// Fast EWMA half-life of the squared-return vol, ms. Default 1000.
+    #[serde(default)]
+    pub hl_f_ms: Option<f64>,
+    /// Slow EWMA half-life of the squared-return vol, ms. Default 30000.
+    #[serde(default)]
+    pub hl_m_ms: Option<f64>,
+    /// Exposure horizon τ (p95 move→land + pad), ms. Default 1830.
+    #[serde(default)]
+    pub tau_ms: Option<f64>,
+    /// Proposer clamp multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary).
+    #[serde(default)]
+    pub k_hi: Option<f64>,
+    /// Instant-shock gate in σ_ref units (K·σ, never a hard bp). Default 3.
+    #[serde(default)]
+    pub z_s: Option<f64>,
+    /// Instant-shock multiplier: the spread opens by at least `c_s·shock`. Default 1.
+    #[serde(default)]
+    pub c_s: Option<f64>,
+    /// Instant-shock decay half-life, SECONDS. Default 0.5.
+    #[serde(default)]
+    pub hl_s: Option<f64>,
+    /// Volatile lane PUBLISHED ids (`publish` alias, else the resolved symbol; e.g.
+    /// `WMON-USDC`). WBTC/cbBTC/BTCB share `symbol: BTC-USDC`, so the raw symbol cannot name a
+    /// lane; boot rejects an unknown lane. Empty = no lane widened.
+    #[serde(default)]
+    pub lanes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedQuotesYml {
@@ -639,6 +695,10 @@ pub struct SignedQuotesYml {
     /// Only matters with a shortened `conf_horizon_class_s.volatile`; roll fleet-wide with it.
     #[serde(default)]
     pub conf_volatile_bases: Vec<String>,
+    /// Proposer-side velocity widening of the signed confidence ([`VelocityConfYml`]). Absent = off,
+    /// byte-identical. Widening only. Roll the binary on every seat before setting the key.
+    #[serde(default)]
+    pub velocity_conf: Option<VelocityConfYml>,
     /// Multiplier on the signed σ per feed class (the σ the on-chain stale term, vega term and curve dispersion
     /// read); a class absent here signs 1.0. Only `volatile`; a value outside [0.5, 1] is refused at boot
     /// (signed.rs): it may only shrink the wire σ. Conf, the mark grid and the cosign price tolerance read the
@@ -4556,6 +4616,21 @@ mod tests {
         let on: SignedQuotesYml =
             serde_yml::from_str(&base("conf_fine_floor_bps: 0.3\n")).expect("parse on");
         assert_eq!(on.conf_fine_floor_bps, Some(0.3));
+        // `velocity_conf` is absent by default (byte-identical) and parses once the key is set.
+        assert!(absent.velocity_conf.is_none(), "velocity_conf off by default");
+        let vc: SignedQuotesYml = serde_yml::from_str(&base(
+            "velocity_conf: {enabled: true, z_c: 0.4, lanes: ['WMON-USDC']}\n",
+        ))
+        .expect("velocity_conf parses");
+        let vc = vc.velocity_conf.expect("present");
+        assert!(vc.enabled);
+        assert_eq!(vc.z_c, Some(0.4));
+        assert_eq!(vc.lanes, vec!["WMON-USDC".to_string()]);
+        // `VelocityConfYml` is deny_unknown_fields: a typo is refused, never silently dropped.
+        assert!(
+            serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {bogus: 1}\n")).is_err(),
+            "an unknown velocity_conf key must be refused"
+        );
         assert_eq!(
             feeds.iter().map(|f| f.symbol.as_str()).collect::<Vec<_>>(),
             vec![

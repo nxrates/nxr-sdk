@@ -508,6 +508,15 @@ pub struct VelocityConfYml {
     /// Proposer clamp multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary).
     #[serde(default)]
     pub k_hi: Option<f64>,
+    /// Instant-shock gate in σ_ref units (K·σ, never a hard bp). Default 3.
+    #[serde(default)]
+    pub z_s: Option<f64>,
+    /// Instant-shock multiplier: the spread opens by at least `c_s·shock`. Default 1.
+    #[serde(default)]
+    pub c_s: Option<f64>,
+    /// Instant-shock decay half-life, SECONDS. Default 0.5.
+    #[serde(default)]
+    pub hl_s: Option<f64>,
     /// Volatile lane PUBLISHED ids (`publish` alias, else the resolved symbol; e.g.
     /// `WMON-USDC`). WBTC/cbBTC/BTCB share `symbol: BTC-USDC`, so the raw symbol cannot name a
     /// lane; boot rejects an unknown lane. Empty = no lane widened.

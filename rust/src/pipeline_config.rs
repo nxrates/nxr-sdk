@@ -472,9 +472,11 @@ fn default_true() -> bool {
 ///
 /// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
 /// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
-/// check and the on-chain halt ceiling unchanged, so divergence in the seat-local σ can never
-/// refuse a blob. The proposer clamps its own value at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`.
-/// No determinism is required across seats. Absent = off, byte-identical.
+/// check and the on-chain halt ceiling, plus one σ-divergence-tolerant inflation cap
+/// (`max(own_conf, ci_ceiling) + k_hi·sigma_overstatement_ceiling(own σ)·√τ`), so divergence in
+/// the seat-local σ within `sigma_tol` cannot refuse a blob. The proposer clamps its own value
+/// at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`. No determinism is required across seats. Absent =
+/// off, byte-identical.
 ///
 /// ROLL ORDER: `SignedQuotesYml` is `deny_unknown_fields`, so an old binary refuses this key at
 /// boot. Put the new binary on every seat first, then add `velocity_conf:` to the config.
@@ -506,7 +508,9 @@ pub struct VelocityConfYml {
     /// Proposer clamp multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary).
     #[serde(default)]
     pub k_hi: Option<f64>,
-    /// Volatile lane symbols (e.g. `WMON-USDC`). Empty = no lane widened.
+    /// Volatile lane PUBLISHED ids (`publish` alias, else the resolved symbol; e.g.
+    /// `WMON-USDC`). WBTC/cbBTC/BTCB share `symbol: BTC-USDC`, so the raw symbol cannot name a
+    /// lane; boot rejects an unknown lane. Empty = no lane widened.
     #[serde(default)]
     pub lanes: Vec<String>,
 }

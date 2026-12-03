@@ -2699,7 +2699,7 @@ fn perp_twap_decay_floor() -> f64 {
     0.3
 }
 fn perp_twap_decay_sigmas() -> f64 {
-    2.5
+    0.0
 }
 
 /// One asset's lead/lag row (`perp_legs.lead_lag.<ASSET>`). Unset fields take the class value.

@@ -2690,6 +2690,10 @@ pub struct PerpLegsYml {
     /// The least share of its configured weight an on-chain leg keeps under the decay (0..=1).
     #[serde(default = "perp_twap_decay_floor")]
     pub twap_decay_floor: f64,
+    /// Lead deadband (bps, 0 = off): a pass whose `|lambda x dev|` is below it moves nothing. Kills the
+    /// sub-premium-noise passes without any tracking loss.
+    #[serde(default)]
+    pub lead_deadband_bps: f64,
 }
 
 fn perp_twap_decay_floor() -> f64 {
@@ -2714,26 +2718,59 @@ pub struct PerpLeadYml {
     pub confirmed_readmit: bool,
 }
 
-/// LEAD gate: every `venues` perp group must be fresh (quoted inside the leg horizon), its deviation
-/// from the mark of the same sign as the others, and all within `max_gap_bps` of each other. Else the
-/// move is 0 for that pass; it comes back by itself on the first pass that agrees. >= 2 venues while
-/// any `lambda > 0`, so one venue alone never moves a mark.
+/// LEAD reference: the `venues` perp groups are BLENDED by weight (no sign gate, no hard drop on
+/// disagreement). A single gross outlier is dropped per venue; the rest must only be coherent within
+/// `max(lead_gap_floor_bps, lead_gap_k * |blend|)`, a bound that grows with the move, and on breach the
+/// single farthest venue is dropped while the blend keeps moving the mark. `max_gap_bps` stays for
+/// `perp_decay_mid` (the DEX decay trigger) only.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PerpAgreeYml {
     #[serde(default)]
     pub venues: Vec<String>,
+    /// DEX-decay venue gap, bps (`perp_decay_mid`); not the lead gate.
     #[serde(default = "perp_agree_gap_bps")]
     pub max_gap_bps: f64,
+    /// Fewest fresh venues that still move the lead. 1 = never close the lead while one venue remains.
+    #[serde(default = "lead_min_fresh")]
+    pub lead_min_fresh: usize,
+    /// Floor of the move-proportional dispersion bound, bps.
+    #[serde(default = "lead_gap_floor")]
+    pub lead_gap_floor_bps: f64,
+    /// Slope of the dispersion bound: `bound = max(floor, k * |blend_dev|)`.
+    #[serde(default = "lead_gap_k")]
+    pub lead_gap_k: f64,
+    /// A venue whose deviation from the blend exceeds this (bps) is a gross outlier and is dropped.
+    #[serde(default = "lead_venue_cap")]
+    pub lead_venue_cap_bps: f64,
 }
 
 impl Default for PerpAgreeYml {
     fn default() -> Self {
-        Self { venues: Vec::new(), max_gap_bps: perp_agree_gap_bps() }
+        Self {
+            venues: Vec::new(),
+            max_gap_bps: perp_agree_gap_bps(),
+            lead_min_fresh: lead_min_fresh(),
+            lead_gap_floor_bps: lead_gap_floor(),
+            lead_gap_k: lead_gap_k(),
+            lead_venue_cap_bps: lead_venue_cap(),
+        }
     }
 }
 
 fn perp_agree_gap_bps() -> f64 {
     3.0
+}
+fn lead_min_fresh() -> usize {
+    1
+}
+fn lead_gap_floor() -> f64 {
+    30.0
+}
+fn lead_gap_k() -> f64 {
+    0.5
+}
+fn lead_venue_cap() -> f64 {
+    150.0
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -2858,6 +2895,7 @@ impl Default for PerpLegsYml {
             lead_clamp: false,
             twap_decay_bps: 0.0,
             twap_decay_floor: perp_twap_decay_floor(),
+            lead_deadband_bps: 0.0,
         }
     }
 }
@@ -2903,6 +2941,11 @@ impl PerpLegsYml {
         }
         let g = &self.agree;
         anyhow::ensure!(fin(g.max_gap_bps) && g.max_gap_bps > 0.0, "perp_legs.agree.max_gap_bps must be > 0");
+        anyhow::ensure!(g.lead_min_fresh >= 1, "perp_legs.agree.lead_min_fresh must be >= 1");
+        anyhow::ensure!(fin(g.lead_gap_floor_bps) && g.lead_gap_floor_bps > 0.0, "perp_legs.agree.lead_gap_floor_bps must be > 0");
+        anyhow::ensure!(fin(g.lead_gap_k) && g.lead_gap_k >= 0.0, "perp_legs.agree.lead_gap_k must be finite and >= 0");
+        anyhow::ensure!(fin(g.lead_venue_cap_bps) && g.lead_venue_cap_bps > 0.0, "perp_legs.agree.lead_venue_cap_bps must be > 0");
+        anyhow::ensure!(fin(self.lead_deadband_bps) && self.lead_deadband_bps >= 0.0, "perp_legs.lead_deadband_bps must be finite and >= 0");
         for v in &g.venues {
             anyhow::ensure!(self.venues.contains(v), "perp_legs.agree.venues: {v} is not a perp_legs venue");
         }
@@ -3472,6 +3515,11 @@ mod tests {
         let y = "enabled: false\nshadow: true\nvenues: [va, vb]\nlead_lag: {AAA: {lambda: 0.3, max_share: 0.3, max_dev_bps: 30}, BBB: {lambda: 0}}\nagree: {venues: [va, vb], max_gap_bps: 3}\n";
         let c: PerpLegsYml = serde_yml::from_str(y).unwrap();
         c.validate().unwrap();
+        assert_eq!((c.agree.lead_min_fresh, c.agree.lead_gap_floor_bps, c.agree.lead_gap_k, c.agree.lead_venue_cap_bps), (1, 30.0, 0.5, 150.0));
+        assert_eq!(c.lead_deadband_bps, 0.0);
+        let mut badfloor = c.clone();
+        badfloor.agree.lead_gap_floor_bps = 0.0;
+        assert!(badfloor.validate().is_err(), "a zero dispersion floor is refused");
         assert_eq!(c.lead_of("aaa"), (0.3, 0.3, 30.0));
         assert_eq!(c.lead_of("BBB").0, 0.0);
         assert_eq!(c.lead_of("ZZZ"), (0.0, c.max_share, c.max_dev_bps), "unlisted = off, class values");

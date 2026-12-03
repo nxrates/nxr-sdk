@@ -2683,8 +2683,11 @@ pub struct PerpLegsYml {
     /// `lambda` x `max_dev_bps` (the band, sign kept) instead of 0. A bigger move never gives less lead.
     #[serde(default)]
     pub lead_clamp: bool,
-    /// ON-CHAIN DECAY (bp, 0 = off): on-chain (DEX, TWAP-by-construction) legs lose their weight as the
-    /// non-DEX legs and perp legs move by this many bp within 5 s; the weight is 0 at the threshold.
+    /// ON-CHAIN DECAY in SIGMAS of the previous lead sigma (0 = off): the move threshold is
+    /// `twap_decay_sigmas * sigma`. The leg keeps `twap_decay_floor` of its weight past it.
+    #[serde(default = "perp_twap_decay_sigmas")]
+    pub twap_decay_sigmas: f64,
+    /// Legacy absolute threshold (bp); unused by the sigma-scaled decay.
     #[serde(default)]
     pub twap_decay_bps: f64,
     /// The least share of its configured weight an on-chain leg keeps under the decay (0..=1).
@@ -2694,6 +2697,9 @@ pub struct PerpLegsYml {
 
 fn perp_twap_decay_floor() -> f64 {
     0.3
+}
+fn perp_twap_decay_sigmas() -> f64 {
+    2.5
 }
 
 /// One asset's lead/lag row (`perp_legs.lead_lag.<ASSET>`). Unset fields take the class value.
@@ -2724,7 +2730,10 @@ pub struct PerpLeadYml {
 pub struct PerpAgreeYml {
     #[serde(default)]
     pub venues: Vec<String>,
-    /// DEX-decay venue gap, bps (`perp_decay_mid`); not the lead gate.
+    /// DEX-decay venue gap in SIGMAS of the previous lead sigma (`perp_decay_mid`); not the lead gate.
+    #[serde(default = "perp_agree_gap_sigmas")]
+    pub max_gap_sigmas: f64,
+    /// Legacy absolute gap (bps); unused by the sigma-scaled decay.
     #[serde(default = "perp_agree_gap_bps")]
     pub max_gap_bps: f64,
     /// Fewest fresh venues that still move the lead. 1 = never close the lead while one venue remains.
@@ -2742,6 +2751,9 @@ pub struct PerpAgreeYml {
     /// Deadband in sigmas: a pass moving less than this x `sigma*sqrt(dt)` moves nothing.
     #[serde(default = "lead_deadband_sigmas")]
     pub lead_deadband_sigmas: f64,
+    /// Per-venue deadband from the leg's own basis MAD, in MADs (funding/basis jumps are not moves).
+    #[serde(default = "lead_deadband_mad_k")]
+    pub lead_deadband_mad_k: f64,
     /// Slope of the move-proportional part of the dispersion bound (dimensionless).
     #[serde(default = "lead_gap_k")]
     pub lead_gap_k: f64,
@@ -2784,12 +2796,14 @@ impl Default for PerpAgreeYml {
     fn default() -> Self {
         Self {
             venues: Vec::new(),
+            max_gap_sigmas: perp_agree_gap_sigmas(),
             max_gap_bps: perp_agree_gap_bps(),
             lead_min_fresh: lead_min_fresh(),
             lead_window_ms: lead_window_ms(),
             lead_sigma_ewma_s: lead_sigma_ewma_s(),
             lead_sigma_floor_bps: lead_sigma_floor_bps(),
             lead_deadband_sigmas: lead_deadband_sigmas(),
+            lead_deadband_mad_k: lead_deadband_mad_k(),
             lead_gap_k: lead_gap_k(),
             lead_k: BTreeMap::new(),
         }
@@ -2798,6 +2812,9 @@ impl Default for PerpAgreeYml {
 
 fn perp_agree_gap_bps() -> f64 {
     3.0
+}
+fn perp_agree_gap_sigmas() -> f64 {
+    0.3
 }
 fn lead_min_fresh() -> usize {
     1
@@ -2813,6 +2830,9 @@ fn lead_sigma_floor_bps() -> f64 {
 }
 fn lead_deadband_sigmas() -> f64 {
     0.1
+}
+fn lead_deadband_mad_k() -> f64 {
+    3.0
 }
 fn lead_gap_k() -> f64 {
     0.5
@@ -2952,6 +2972,7 @@ impl Default for PerpLegsYml {
             max_dev_bps: perp_max_dev_bps(),
             funding_freeze_s: perp_funding_freeze_s(),
             lead_clamp: false,
+            twap_decay_sigmas: perp_twap_decay_sigmas(),
             twap_decay_bps: 0.0,
             twap_decay_floor: perp_twap_decay_floor(),
         }
@@ -2977,7 +2998,7 @@ impl PerpLegsYml {
         anyhow::ensure!(b.window_h > 0.0 && b.window_h <= 168.0, "perp_legs.basis.window_h outside (0, 168]");
         anyhow::ensure!(fin(b.max_stale_h) && b.max_stale_h > 0.0, "perp_legs.basis.max_stale_h must be > 0");
         anyhow::ensure!(fin(self.funding_freeze_s) && self.funding_freeze_s >= 0.0, "perp_legs.funding_freeze_s must be >= 0");
-        anyhow::ensure!(fin(self.twap_decay_bps) && self.twap_decay_bps >= 0.0, "perp_legs.twap_decay_bps {} must be finite and >= 0", self.twap_decay_bps);
+        anyhow::ensure!(fin(self.twap_decay_sigmas) && self.twap_decay_sigmas >= 0.0, "perp_legs.twap_decay_sigmas must be finite and >= 0");
         anyhow::ensure!(
             fin(self.twap_decay_floor) && (0.0..=1.0).contains(&self.twap_decay_floor),
             "perp_legs.twap_decay_floor {} outside [0, 1]",
@@ -2998,7 +3019,7 @@ impl PerpLegsYml {
             }
         }
         let g = &self.agree;
-        anyhow::ensure!(fin(g.max_gap_bps) && g.max_gap_bps > 0.0, "perp_legs.agree.max_gap_bps must be > 0");
+        anyhow::ensure!(fin(g.max_gap_sigmas) && g.max_gap_sigmas > 0.0, "perp_legs.agree.max_gap_sigmas must be > 0");
         anyhow::ensure!(g.lead_min_fresh >= 1, "perp_legs.agree.lead_min_fresh must be >= 1");
         if !g.venues.is_empty() {
             anyhow::ensure!(
@@ -3013,6 +3034,7 @@ impl PerpLegsYml {
         anyhow::ensure!((10..=600).contains(&g.lead_sigma_ewma_s), "perp_legs.agree.lead_sigma_ewma_s must be in [10, 600]");
         anyhow::ensure!(fin(g.lead_sigma_floor_bps) && g.lead_sigma_floor_bps > 0.0, "perp_legs.agree.lead_sigma_floor_bps must be > 0");
         anyhow::ensure!(fin(g.lead_deadband_sigmas) && g.lead_deadband_sigmas >= 0.0, "perp_legs.agree.lead_deadband_sigmas must be finite and >= 0");
+        anyhow::ensure!(fin(g.lead_deadband_mad_k) && g.lead_deadband_mad_k >= 0.0, "perp_legs.agree.lead_deadband_mad_k must be finite and >= 0");
         for (class, k) in &g.lead_k {
             for (name, v) in [("k_out", k.k_out), ("k_dev", k.k_dev), ("k_single", k.k_single), ("k_floor", k.k_floor)] {
                 anyhow::ensure!(fin(v) && v > 0.0, "perp_legs.agree.lead_k.{class}.{name} must be finite and > 0");

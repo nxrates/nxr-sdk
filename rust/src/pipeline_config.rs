@@ -471,6 +471,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedQuotesYml {
+    /// BREADTH WIDENING (default OFF). When on, a volatile lane whose measured
+    /// live depth share is below `MIN_LIVE_SHARE` signs with its confidence
+    /// scaled by the missing live share instead of refusing on `breadth`; the
+    /// class ci ceiling still binds. Off = byte-identical pre-change behaviour.
+    #[serde(default)]
+    pub breadth_widen: bool,
     /// DEPLOYMENT-WIDE DEFAULT record layout, for domains that declare no
     /// [`SignedDomainYml::record_format`] of their own. Absent = the build's
     /// native [`RecordFormat::Ticker22`].
@@ -2248,6 +2254,12 @@ pub struct RateLimitsYml {
 /// when the callsite needs one.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CexsYml {
+    /// PERP-CONFIRMED ADMISSION (default OFF). When on, an ingest frame the
+    /// peer-median veto dropped is ADMITTED to the price if its return since the
+    /// venue's last accepted mid agrees in sign with the perp-lead move and is
+    /// within K*sigma of it. Off = every such frame stays rejected.
+    #[serde(default)]
+    pub perp_confirmed_admit: bool,
     /// Min 24h USD volume for a volatile asset to be eligible (weights scraper).
     /// Was: `weights::config::default_min_volatile`.
     #[serde(default)]

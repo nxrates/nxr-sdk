@@ -650,6 +650,18 @@ pub struct ProviderEntry {
     /// `ρ_v`: squared relative distance of the leg from its caller's
     /// reference, added to the kernel's variance. 0 = none measured.
     pub resid: f64,
+    /// Liveness of the last frame REFUSED on price alone (peer-outlier / implied
+    /// band). The venue is up and quoting; only its price is out of the blend.
+    /// Read by the DISAGREEMENT floor and nothing else: never by
+    /// [`Self::carried`], TDWAP, `live_n`, `min_active`, pegged sources or the
+    /// coverage share. `reject_mid == 0` = no rejected frame since the last
+    /// accepted one.
+    pub reject_live_at: Instant,
+    /// The mid of that rejected frame.
+    pub reject_mid: f64,
+    /// `last_update` when that rejected frame arrived: the window the reject is
+    /// judged over starts at the venue's last ACCEPTED frame.
+    pub reject_accepted_at: Instant,
 }
 
 impl ProviderEntry {
@@ -673,6 +685,9 @@ impl ProviderEntry {
             joined: Some(now),
             last_gap_secs: 0.0,
             resid: 0.0,
+            reject_live_at: now,
+            reject_mid: 0.0,
+            reject_accepted_at: now,
         }
     }
 
@@ -709,6 +724,8 @@ impl ProviderEntry {
         self.last_update = now;
         self.live_at = now;
         self.index = index;
+        // An accepted price supersedes any rejected observation.
+        self.reject_mid = 0.0;
         // A real provider frame supersedes any earlier injected value.
         self.injected = false;
     }
@@ -748,6 +765,7 @@ impl ProviderEntry {
         self.index.vbid = vbid;
         self.index.vask = vask;
         self.injected = true;
+        self.reject_mid = 0.0;
     }
 }
 

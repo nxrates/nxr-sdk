@@ -472,8 +472,9 @@ fn default_true() -> bool {
 ///
 /// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
 /// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
-/// check unchanged and gain one anti-inflation ceiling (`k_hi·σ_ref·√τ + legacy`). No determinism
-/// is required across seats. Absent = off, byte-identical.
+/// check and the on-chain halt ceiling unchanged, so divergence in the seat-local σ can never
+/// refuse a blob. The proposer clamps its own value at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`.
+/// No determinism is required across seats. Absent = off, byte-identical.
 ///
 /// ROLL ORDER: `SignedQuotesYml` is `deny_unknown_fields`, so an old binary refuses this key at
 /// boot. Put the new binary on every seat first, then add `velocity_conf:` to the config.
@@ -487,22 +488,22 @@ pub struct VelocityConfYml {
     /// Z(v,u) base term (calm floor of the velocity multiplier). Default 0.5.
     #[serde(default)]
     pub z_c: Option<f64>,
-    /// Z(v,u) slope on `(v − 1)₊`. Default 1.5.
+    /// Z(v,u) slope on `(v − 1)₊`. Default 5.
     #[serde(default)]
     pub z_1: Option<f64>,
-    /// Z(v,u) weight on `min(u²τ, 4)`. Default 0.5.
+    /// Z(v,u) weight on `min(u²τ, 4)`. Default 0.
     #[serde(default)]
     pub z_2: Option<f64>,
-    /// Fast EWMA half-life of the squared-return vol, ms. Default 2000.
+    /// Fast EWMA half-life of the squared-return vol, ms. Default 1000.
     #[serde(default)]
     pub hl_f_ms: Option<f64>,
     /// Slow EWMA half-life of the squared-return vol, ms. Default 30000.
     #[serde(default)]
     pub hl_m_ms: Option<f64>,
-    /// Exposure horizon τ (p95 move→land + pad), ms. Default 1000.
+    /// Exposure horizon τ (p95 move→land + pad), ms. Default 1830.
     #[serde(default)]
     pub tau_ms: Option<f64>,
-    /// Anti-inflation cap multiple of `σ_ref·√τ`. Default 12.
+    /// Proposer clamp multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary).
     #[serde(default)]
     pub k_hi: Option<f64>,
     /// Volatile lane symbols (e.g. `WMON-USDC`). Empty = no lane widened.

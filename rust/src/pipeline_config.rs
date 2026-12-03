@@ -2690,10 +2690,6 @@ pub struct PerpLegsYml {
     /// The least share of its configured weight an on-chain leg keeps under the decay (0..=1).
     #[serde(default = "perp_twap_decay_floor")]
     pub twap_decay_floor: f64,
-    /// Lead deadband (bps, 0 = off): a pass whose `|lambda x dev|` is below it moves nothing. Kills the
-    /// sub-premium-noise passes without any tracking loss.
-    #[serde(default)]
-    pub lead_deadband_bps: f64,
 }
 
 fn perp_twap_decay_floor() -> f64 {
@@ -2718,11 +2714,13 @@ pub struct PerpLeadYml {
     pub confirmed_readmit: bool,
 }
 
-/// LEAD reference: the `venues` perp groups are BLENDED by weight (no sign gate, no hard drop on
-/// disagreement). A single gross outlier is dropped per venue; the rest must only be coherent within
-/// `max(lead_gap_floor_bps, lead_gap_k * |blend|)`, a bound that grows with the move, and on breach the
-/// single farthest venue is dropped while the blend keeps moving the mark. `max_gap_bps` stays for
-/// `perp_decay_mid` (the DEX decay trigger) only.
+/// LEAD reference: perps never agree in ABSOLUTE LEVEL, so the lead is computed on RETURNS. Each
+/// venue's basis-adjusted return over `lead_window_ms` is compared with the spot mark's return over the
+/// same window, blended by weight (volume/depth), and the lead is `lambda x (blended - spot)`. Bounds
+/// are dynamic, scaled by the asset's own realized sigma (`K * sigma * sqrt(dt)`): no fixed bp gate.
+/// A gross venue outlier is dropped; the rest must only be coherent within
+/// `max(k_floor * sigma*sqrt(dt), 0.5 * |blend|)`. On breach the farthest venue is dropped (re-checked)
+/// while the blend keeps moving the mark. `max_gap_bps` stays for `perp_decay_mid` (DEX decay) only.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PerpAgreeYml {
     #[serde(default)]
@@ -2733,15 +2731,54 @@ pub struct PerpAgreeYml {
     /// Fewest fresh venues that still move the lead. 1 = never close the lead while one venue remains.
     #[serde(default = "lead_min_fresh")]
     pub lead_min_fresh: usize,
-    /// Floor of the move-proportional dispersion bound, bps.
-    #[serde(default = "lead_gap_floor")]
-    pub lead_gap_floor_bps: f64,
-    /// Slope of the dispersion bound: `bound = max(floor, k * |blend_dev|)`.
+    /// Return window (ms): each venue's and the spot mark's return are measured over it.
+    #[serde(default = "lead_window_ms")]
+    pub lead_window_ms: u32,
+    /// Realized-sigma EWMA memory (s) of 1 s mark returns (1-5 min).
+    #[serde(default = "lead_sigma_ewma_s")]
+    pub lead_sigma_ewma_s: u32,
+    /// Minimum `sigma * sqrt(dt)` (bps) for quiet markets, so a dead tape still has a scale.
+    #[serde(default = "lead_sigma_floor_bps")]
+    pub lead_sigma_floor_bps: f64,
+    /// Deadband in sigmas: a pass moving less than this x `sigma*sqrt(dt)` moves nothing.
+    #[serde(default = "lead_deadband_sigmas")]
+    pub lead_deadband_sigmas: f64,
+    /// Slope of the move-proportional part of the dispersion bound (dimensionless).
     #[serde(default = "lead_gap_k")]
     pub lead_gap_k: f64,
-    /// A venue whose deviation from the blend exceeds this (bps) is a gross outlier and is dropped.
-    #[serde(default = "lead_venue_cap")]
-    pub lead_venue_cap_bps: f64,
+    /// Per asset-class K multipliers (`CR`, `EQ`, `FX`, `CM`, `IP`; `default` for the rest).
+    #[serde(default)]
+    pub lead_k: BTreeMap<String, PerpLeadKYml>,
+}
+
+impl PerpAgreeYml {
+    /// The K row for an asset class (exact, else `default`, else the CR defaults).
+    pub fn k_for(&self, class: &str) -> PerpLeadKYml {
+        self.lead_k.get(class).or_else(|| self.lead_k.get("default")).copied().unwrap_or_default()
+    }
+}
+
+/// A class's lead K multipliers: every bound is `K x sigma * sqrt(dt)` (no fixed bp).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub struct PerpLeadKYml {
+    /// Venue outlier cap (a venue this far from the spot return in sigmas is a bad print).
+    #[serde(default = "lead_k_out")]
+    pub k_out: f64,
+    /// Clamp on the lead move past the band.
+    #[serde(default = "lead_k_dev")]
+    pub k_dev: f64,
+    /// Cap on a LONE venue's move.
+    #[serde(default = "lead_k_single")]
+    pub k_single: f64,
+    /// Floor of the dispersion bound.
+    #[serde(default = "lead_k_floor")]
+    pub k_floor: f64,
+}
+
+impl Default for PerpLeadKYml {
+    fn default() -> Self {
+        Self { k_out: lead_k_out(), k_dev: lead_k_dev(), k_single: lead_k_single(), k_floor: lead_k_floor() }
+    }
 }
 
 impl Default for PerpAgreeYml {
@@ -2750,9 +2787,12 @@ impl Default for PerpAgreeYml {
             venues: Vec::new(),
             max_gap_bps: perp_agree_gap_bps(),
             lead_min_fresh: lead_min_fresh(),
-            lead_gap_floor_bps: lead_gap_floor(),
+            lead_window_ms: lead_window_ms(),
+            lead_sigma_ewma_s: lead_sigma_ewma_s(),
+            lead_sigma_floor_bps: lead_sigma_floor_bps(),
+            lead_deadband_sigmas: lead_deadband_sigmas(),
             lead_gap_k: lead_gap_k(),
-            lead_venue_cap_bps: lead_venue_cap(),
+            lead_k: BTreeMap::new(),
         }
     }
 }
@@ -2763,14 +2803,34 @@ fn perp_agree_gap_bps() -> f64 {
 fn lead_min_fresh() -> usize {
     1
 }
-fn lead_gap_floor() -> f64 {
-    30.0
+fn lead_window_ms() -> u32 {
+    2_000
+}
+fn lead_sigma_ewma_s() -> u32 {
+    180
+}
+fn lead_sigma_floor_bps() -> f64 {
+    1.0
+}
+fn lead_deadband_sigmas() -> f64 {
+    0.1
 }
 fn lead_gap_k() -> f64 {
     0.5
 }
-fn lead_venue_cap() -> f64 {
-    150.0
+/// Replay-derived CR defaults: at the 09:39 BTC crash sigma*sqrt(dt) ~ 10 bp, so 3x = the 30 bp clamp,
+/// 1x = the 10 bp single-venue cap, 12x = the 120 bp venue cap, 3x = the 30 bp dispersion floor.
+fn lead_k_out() -> f64 {
+    12.0
+}
+fn lead_k_dev() -> f64 {
+    3.0
+}
+fn lead_k_single() -> f64 {
+    1.0
+}
+fn lead_k_floor() -> f64 {
+    3.0
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -2895,7 +2955,6 @@ impl Default for PerpLegsYml {
             lead_clamp: false,
             twap_decay_bps: 0.0,
             twap_decay_floor: perp_twap_decay_floor(),
-            lead_deadband_bps: 0.0,
         }
     }
 }
@@ -2942,10 +3001,25 @@ impl PerpLegsYml {
         let g = &self.agree;
         anyhow::ensure!(fin(g.max_gap_bps) && g.max_gap_bps > 0.0, "perp_legs.agree.max_gap_bps must be > 0");
         anyhow::ensure!(g.lead_min_fresh >= 1, "perp_legs.agree.lead_min_fresh must be >= 1");
-        anyhow::ensure!(fin(g.lead_gap_floor_bps) && g.lead_gap_floor_bps > 0.0, "perp_legs.agree.lead_gap_floor_bps must be > 0");
-        anyhow::ensure!(fin(g.lead_gap_k) && g.lead_gap_k >= 0.0, "perp_legs.agree.lead_gap_k must be finite and >= 0");
-        anyhow::ensure!(fin(g.lead_venue_cap_bps) && g.lead_venue_cap_bps > 0.0, "perp_legs.agree.lead_venue_cap_bps must be > 0");
-        anyhow::ensure!(fin(self.lead_deadband_bps) && self.lead_deadband_bps >= 0.0, "perp_legs.lead_deadband_bps must be finite and >= 0");
+        if !g.venues.is_empty() {
+            anyhow::ensure!(
+                g.lead_min_fresh <= g.venues.len(),
+                "perp_legs.agree.lead_min_fresh {} > {} agree venues",
+                g.lead_min_fresh,
+                g.venues.len()
+            );
+        }
+        anyhow::ensure!(fin(g.lead_gap_k) && (0.0..=1.0).contains(&g.lead_gap_k), "perp_legs.agree.lead_gap_k must be in [0, 1]");
+        anyhow::ensure!((100..=10_000).contains(&g.lead_window_ms), "perp_legs.agree.lead_window_ms must be in [100, 10000]");
+        anyhow::ensure!((10..=600).contains(&g.lead_sigma_ewma_s), "perp_legs.agree.lead_sigma_ewma_s must be in [10, 600]");
+        anyhow::ensure!(fin(g.lead_sigma_floor_bps) && g.lead_sigma_floor_bps > 0.0, "perp_legs.agree.lead_sigma_floor_bps must be > 0");
+        anyhow::ensure!(fin(g.lead_deadband_sigmas) && g.lead_deadband_sigmas >= 0.0, "perp_legs.agree.lead_deadband_sigmas must be finite and >= 0");
+        for (class, k) in &g.lead_k {
+            for (name, v) in [("k_out", k.k_out), ("k_dev", k.k_dev), ("k_single", k.k_single), ("k_floor", k.k_floor)] {
+                anyhow::ensure!(fin(v) && v > 0.0, "perp_legs.agree.lead_k.{class}.{name} must be finite and > 0");
+            }
+            anyhow::ensure!(k.k_out >= k.k_dev, "perp_legs.agree.lead_k.{class}.k_out {} < k_dev {}: a legitimate move would drop every venue", k.k_out, k.k_dev);
+        }
         for v in &g.venues {
             anyhow::ensure!(self.venues.contains(v), "perp_legs.agree.venues: {v} is not a perp_legs venue");
         }
@@ -3515,11 +3589,18 @@ mod tests {
         let y = "enabled: false\nshadow: true\nvenues: [va, vb]\nlead_lag: {AAA: {lambda: 0.3, max_share: 0.3, max_dev_bps: 30}, BBB: {lambda: 0}}\nagree: {venues: [va, vb], max_gap_bps: 3}\n";
         let c: PerpLegsYml = serde_yml::from_str(y).unwrap();
         c.validate().unwrap();
-        assert_eq!((c.agree.lead_min_fresh, c.agree.lead_gap_floor_bps, c.agree.lead_gap_k, c.agree.lead_venue_cap_bps), (1, 30.0, 0.5, 150.0));
-        assert_eq!(c.lead_deadband_bps, 0.0);
-        let mut badfloor = c.clone();
-        badfloor.agree.lead_gap_floor_bps = 0.0;
-        assert!(badfloor.validate().is_err(), "a zero dispersion floor is refused");
+        assert_eq!((c.agree.lead_min_fresh, c.agree.lead_gap_k, c.agree.lead_window_ms, c.agree.lead_sigma_ewma_s), (1, 0.5, 2_000, 180));
+        assert_eq!(c.agree.lead_sigma_floor_bps, 1.0);
+        assert_eq!(c.agree.k_for("CR"), PerpLeadKYml::default(), "class defaults are the CR K row");
+        let mut badwindow = c.clone();
+        badwindow.agree.lead_window_ms = 0;
+        assert!(badwindow.validate().is_err(), "a zero return window is refused");
+        let mut badk = c.clone();
+        badk.agree.lead_k.insert("CR".into(), PerpLeadKYml { k_out: 1.0, k_dev: 3.0, ..PerpLeadKYml::default() });
+        assert!(badk.validate().is_err(), "k_out < k_dev would drop every venue");
+        let mut toomany = c.clone();
+        toomany.agree.lead_min_fresh = 3;
+        assert!(toomany.validate().is_err(), "min_fresh cannot exceed the venues");
         assert_eq!(c.lead_of("aaa"), (0.3, 0.3, 30.0));
         assert_eq!(c.lead_of("BBB").0, 0.0);
         assert_eq!(c.lead_of("ZZZ"), (0.0, c.max_share, c.max_dev_bps), "unlisted = off, class values");

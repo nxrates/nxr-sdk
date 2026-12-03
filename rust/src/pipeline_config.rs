@@ -473,7 +473,7 @@ fn default_true() -> bool {
 /// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
 /// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
 /// check and the on-chain halt ceiling, plus one σ-divergence-tolerant inflation cap
-/// (`max(own_conf, ci_ceiling) + k_hi·sigma_overstatement_ceiling(own σ)·√τ`), so divergence in
+/// (`own_conf + k_hi·max(2·own σ_ref, own σ_ref + sigma_tol)·√τ`), so divergence in
 /// the seat-local σ within `sigma_tol` cannot refuse a blob. The proposer clamps its own value
 /// at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`. No determinism is required across seats. Absent =
 /// off, byte-identical.
@@ -493,7 +493,7 @@ pub struct VelocityConfYml {
     /// Z(v,u) slope on `(v − 1)₊`. Default 5.
     #[serde(default)]
     pub z_1: Option<f64>,
-    /// Z(v,u) weight on `min(u²τ, 4)`. Default 0.
+    /// Z(v,u) weight on `min(u²τ, 4)` (trend widening, gated on |u|). Default 1.
     #[serde(default)]
     pub z_2: Option<f64>,
     /// Fast EWMA half-life of the squared-return vol, ms. Default 1000.

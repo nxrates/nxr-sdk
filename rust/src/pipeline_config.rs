@@ -472,11 +472,10 @@ fn default_true() -> bool {
 ///
 /// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
 /// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
-/// check and the on-chain halt ceiling, plus one σ-divergence-tolerant inflation cap
-/// (`own_conf + k_hi·max(2·own σ_ref, own σ_ref + sigma_tol)·√τ`), so divergence in
-/// the seat-local σ within `sigma_tol` cannot refuse a blob. The proposer clamps its own value
-/// at `min(k_hi·σ_ref·√τ, ci ceiling, halt)`. No determinism is required across seats. Absent =
-/// off, byte-identical.
+/// check and the on-chain halt ceiling UNCHANGED (no velocity/shock cap: an honest shock can
+/// exceed any cap and would black out the blob). The proposer caps the EWMA part at
+/// `k_hi·σ_ref·√τ` and clamps the total at `min(ci ceiling, halt)`. No determinism is required
+/// across seats. Absent = off, byte-identical.
 ///
 /// ROLL ORDER: `SignedQuotesYml` is `deny_unknown_fields`, so an old binary refuses this key at
 /// boot. Put the new binary on every seat first, then add `velocity_conf:` to the config.
@@ -505,7 +504,7 @@ pub struct VelocityConfYml {
     /// Exposure horizon τ (p95 move→land + pad), ms. Default 1830.
     #[serde(default)]
     pub tau_ms: Option<f64>,
-    /// Proposer clamp multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary).
+    /// EWMA cap multiple of `σ_ref·√τ`. Default 8 (fitted Preset A canary); the shock is added on top.
     #[serde(default)]
     pub k_hi: Option<f64>,
     /// Instant-shock gate in σ_ref units (K·σ, never a hard bp). Default 3.

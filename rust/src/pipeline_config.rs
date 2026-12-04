@@ -516,6 +516,9 @@ pub struct VelocityConfYml {
     /// Instant-shock decay half-life, SECONDS. Default 0.5.
     #[serde(default)]
     pub hl_s: Option<f64>,
+    /// Rolling shock horizon, in 50 ms buckets (default 8 = 400 ms). 1..=64.
+    #[serde(default)]
+    pub window_buckets: Option<u32>,
     /// Volatile lane PUBLISHED ids (`publish` alias, else the resolved symbol; e.g.
     /// `WMON-USDC`). WBTC/cbBTC/BTCB share `symbol: BTC-USDC`, so the raw symbol cannot name a
     /// lane; boot rejects an unknown lane. Empty = no lane widened.

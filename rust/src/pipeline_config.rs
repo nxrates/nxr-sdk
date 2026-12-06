@@ -545,7 +545,7 @@ pub struct ShockR3Yml {
     /// Full-size hold after the last move, ms. Default 300.
     #[serde(default)]
     pub hold_ms: Option<f64>,
-    /// A move of at least `rho` x the held peak keeps the hold. Default 0.5.
+    /// Unused (only a raise extends a shock); kept so existing configs parse. Default 0.5.
     #[serde(default)]
     pub rho: Option<f64>,
     /// Shock bound in 30 m σ units: `shock <= k_cap_sigma·σ30`. Default 4.
@@ -569,6 +569,10 @@ pub struct ShockR3Yml {
     /// Lead providers counted at full size when confirmed. Default Binance + Bybit perps.
     #[serde(default)]
     pub liquid_leads: Option<Vec<String>>,
+    /// The v2 shock on an r3 lane: `max` (shock = max(v2, r3)) or `replace` (r3 only). Default `max`;
+    /// any other value refuses boot.
+    #[serde(default)]
+    pub with_v2: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -4680,7 +4684,7 @@ mod tests {
         );
         assert!(vc.shock_r3.is_none(), "shock_r3 off by default");
         let r3: SignedQuotesYml = serde_yml::from_str(&base(
-            "velocity_conf: {enabled: true, lanes: ['ETH-USDC'], shock_r3: {enabled: true, lanes: ['ETH-USDC'], hold_ms: 250, c_s: 1.0, hl_s: 0.75, liquid_leads: [binance_futures]}}\n",
+            "velocity_conf: {enabled: true, lanes: ['ETH-USDC'], shock_r3: {enabled: true, lanes: ['ETH-USDC'], hold_ms: 250, c_s: 1.0, hl_s: 0.75, liquid_leads: [binance_futures], with_v2: replace}}\n",
         ))
         .expect("shock_r3 parses");
         let r3 = r3.velocity_conf.expect("present").shock_r3.expect("shock_r3 present");
@@ -4689,6 +4693,7 @@ mod tests {
         assert_eq!(r3.rho, None);
         assert_eq!((r3.c_s, r3.hl_s, r3.z_s), (Some(1.0), Some(0.75), None));
         assert_eq!(r3.liquid_leads, Some(vec!["binance_futures".to_string()]));
+        assert_eq!(r3.with_v2.as_deref(), Some("replace"));
         assert!(
             serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {shock_r3: {bogus: 1}}\n")).is_err(),
             "an unknown shock_r3 key must be refused"

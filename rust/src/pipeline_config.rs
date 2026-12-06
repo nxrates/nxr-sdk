@@ -531,8 +531,8 @@ pub struct VelocityConfYml {
 
 /// `signed_quotes.velocity_conf.shock_r3`: the instant shock as the FULL move of the composite mark
 /// over horizons up to `max(window_buckets, hl_s)`, held while price keeps moving, exactly 0 at
-/// `hold_ms + 3·hl_s` after the last move. Reuses `z_s`, `c_s`, `hl_s`, `window_buckets`. Proposer
-/// only, raise-only over the legacy conf. Lanes must also be `velocity_conf` lanes.
+/// `hold_ms + 3·hl_s` after the last move. Own `z_s`, `c_s`, `hl_s`, `window_buckets` (never the v2
+/// keys). Proposer only, raise-only over the legacy conf. Lanes must also be `velocity_conf` lanes.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShockR3Yml {
@@ -554,6 +554,18 @@ pub struct ShockR3Yml {
     /// An unconfirmed lead move adds at most `cap_x` horizon gates. Default 0 (nothing).
     #[serde(default)]
     pub cap_x: Option<f64>,
+    /// Gate in σ_ref units. Default 3.
+    #[serde(default)]
+    pub z_s: Option<f64>,
+    /// Shock per unit of move (1 = proportionate). Default 1.
+    #[serde(default)]
+    pub c_s: Option<f64>,
+    /// Decay half-life after the hold, seconds. Default 0.75.
+    #[serde(default)]
+    pub hl_s: Option<f64>,
+    /// Horizon floor, 50 ms buckets; horizon = max(this, hl_s/50 ms), at most 63. Default 8.
+    #[serde(default)]
+    pub window_buckets: Option<u32>,
     /// Lead providers counted at full size when confirmed. Default Binance + Bybit perps.
     #[serde(default)]
     pub liquid_leads: Option<Vec<String>>,
@@ -4668,13 +4680,14 @@ mod tests {
         );
         assert!(vc.shock_r3.is_none(), "shock_r3 off by default");
         let r3: SignedQuotesYml = serde_yml::from_str(&base(
-            "velocity_conf: {enabled: true, lanes: ['ETH-USDC'], shock_r3: {enabled: true, lanes: ['ETH-USDC'], hold_ms: 250, liquid_leads: [binance_futures]}}\n",
+            "velocity_conf: {enabled: true, lanes: ['ETH-USDC'], shock_r3: {enabled: true, lanes: ['ETH-USDC'], hold_ms: 250, c_s: 1.0, hl_s: 0.75, liquid_leads: [binance_futures]}}\n",
         ))
         .expect("shock_r3 parses");
         let r3 = r3.velocity_conf.expect("present").shock_r3.expect("shock_r3 present");
         assert!(r3.enabled);
         assert_eq!(r3.hold_ms, Some(250.0));
         assert_eq!(r3.rho, None);
+        assert_eq!((r3.c_s, r3.hl_s, r3.z_s), (Some(1.0), Some(0.75), None));
         assert_eq!(r3.liquid_leads, Some(vec!["binance_futures".to_string()]));
         assert!(
             serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {shock_r3: {bogus: 1}}\n")).is_err(),

@@ -525,14 +525,15 @@ pub struct VelocityConfYml {
     #[serde(default)]
     pub lanes: Vec<String>,
     /// Shock r3 ([`ShockR3Yml`]). Absent or `enabled: false` = the v2 shock, byte-identical.
+    /// ROLL ORDER: this struct is `deny_unknown_fields`, so a binary built before this key refuses
+    /// `shock_r3:` at boot. Roll images first, add the key to configs after.
     #[serde(default)]
     pub shock_r3: Option<ShockR3Yml>,
 }
 
-/// `signed_quotes.velocity_conf.shock_r3`: the instant shock as the FULL move of the composite mark
-/// over horizons up to `max(window_buckets, hl_s)`, held while price keeps moving, exactly 0 at
-/// `hold_ms + 3·hl_s` after the last move. Own `z_s`, `c_s`, `hl_s`, `window_buckets` (never the v2
-/// keys). Proposer only, raise-only over the legacy conf. Lanes must also be `velocity_conf` lanes.
+/// `velocity_conf.shock_r3`: r3 instant shock, off by default. Own keys (`z_s`, `c_s`, `hl_s`,
+/// `window_buckets`), never the v2 keys; `rho` is accepted but unused.
+/// `with_v2` is `"max"` | `"replace"`, default `"max"`; the consumer validates it at boot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShockR3Yml {
@@ -563,7 +564,8 @@ pub struct ShockR3Yml {
     /// Decay half-life after the hold, seconds. Default 0.75.
     #[serde(default)]
     pub hl_s: Option<f64>,
-    /// Horizon floor, 50 ms buckets; horizon = max(this, hl_s/50 ms), at most 63. Default 8.
+    /// Horizon floor, 50 ms buckets; horizon = max(this, hl_s/50 ms). The consumer clamps it to
+    /// 1..=63 (not refused). Default 8.
     #[serde(default)]
     pub window_buckets: Option<u32>,
     /// Lead providers counted at full size when confirmed. Default Binance + Bybit perps.
@@ -4747,6 +4749,60 @@ mod tests {
         );
         assert!(!feeds[0].invert, "invert defaults false");
     }
+
+    fn shock_r3_cfg(vc: &str) -> String {
+        format!(
+            "oracle: '0x1111111111111111111111111111111111111111'\nchain_id: 1\n\
+             min_interval_ms: 5\nmark_max_age_ms: 500\nmin_accepted_providers: 1\n\
+             quorum: 1\npeers: []\nfeeds:\n  - {{ symbol: 'WBTC-USDC', cosign_tolerance_bps: 5.0, fine_conf: true }}\n\
+             velocity_conf: {{{vc}}}\n"
+        )
+    }
+
+    #[test]
+    fn shock_r3_empty_block_off() {
+        let cfg: SignedQuotesYml =
+            serde_yml::from_str(&shock_r3_cfg("shock_r3: {}")).expect("empty shock_r3 parses");
+        let r3 = cfg.velocity_conf.expect("present").shock_r3.expect("block present");
+        assert!(!r3.enabled, "enabled defaults false");
+        assert!(r3.lanes.is_empty(), "lanes default empty");
+        assert_eq!(r3.with_v2, None, "with_v2 absent = max");
+    }
+
+    #[test]
+    fn shock_r3_keys_round_trip() {
+        let cfg: SignedQuotesYml = serde_yml::from_str(&shock_r3_cfg(
+            "shock_r3: {enabled: true, lanes: ['ETH-USDC'], z_s: 2.5, c_s: 1.5, hl_s: 0.6, \
+             window_buckets: 12, hold_ms: 250, rho: 0.4, k_cap_sigma: 3.0, cap_x: 1.0, \
+             liquid_leads: [binance_futures, bybit_futures], with_v2: replace}",
+        ))
+        .expect("every shock_r3 key parses");
+        let r3 = cfg.velocity_conf.expect("present").shock_r3.expect("block present");
+        assert!(r3.enabled);
+        assert_eq!(r3.lanes, vec!["ETH-USDC".to_string()]);
+        assert_eq!(r3.z_s, Some(2.5));
+        assert_eq!(r3.c_s, Some(1.5));
+        assert_eq!(r3.hl_s, Some(0.6));
+        assert_eq!(r3.window_buckets, Some(12));
+        assert_eq!(r3.hold_ms, Some(250.0));
+        assert_eq!(r3.rho, Some(0.4));
+        assert_eq!(r3.k_cap_sigma, Some(3.0));
+        assert_eq!(r3.cap_x, Some(1.0));
+        assert_eq!(
+            r3.liquid_leads,
+            Some(vec!["binance_futures".to_string(), "bybit_futures".to_string()])
+        );
+        assert_eq!(r3.with_v2.as_deref(), Some("replace"));
+    }
+
+    #[test]
+    fn shock_r3_unknown_key_refused() {
+        assert!(
+            serde_yml::from_str::<SignedQuotesYml>(&shock_r3_cfg("shock_r3: {bogus: 1}")).is_err(),
+            "an unknown shock_r3 key must be refused"
+        );
+    }
+
     /// The per-domain `lane_map` YAML shape an operator actually writes.
     ///
     /// It exists because a lane map is a property of the CONSUMER: V3 packs 10

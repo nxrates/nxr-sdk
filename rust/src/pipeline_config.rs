@@ -524,6 +524,39 @@ pub struct VelocityConfYml {
     /// lane; boot rejects an unknown lane. Empty = no lane widened.
     #[serde(default)]
     pub lanes: Vec<String>,
+    /// Shock r3 ([`ShockR3Yml`]). Absent or `enabled: false` = the v2 shock, byte-identical.
+    #[serde(default)]
+    pub shock_r3: Option<ShockR3Yml>,
+}
+
+/// `signed_quotes.velocity_conf.shock_r3`: the instant shock as the FULL move of the composite mark
+/// over horizons up to `max(window_buckets, hl_s)`, held while price keeps moving, exactly 0 at
+/// `hold_ms + 3·hl_s` after the last move. Reuses `z_s`, `c_s`, `hl_s`, `window_buckets`. Proposer
+/// only, raise-only over the legacy conf. Lanes must also be `velocity_conf` lanes.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShockR3Yml {
+    /// Master switch. `false` = off, byte-identical.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Published lane ids on r3 (a subset of `velocity_conf.lanes`).
+    #[serde(default)]
+    pub lanes: Vec<String>,
+    /// Full-size hold after the last move, ms. Default 300.
+    #[serde(default)]
+    pub hold_ms: Option<f64>,
+    /// A move of at least `rho` x the held peak keeps the hold. Default 0.5.
+    #[serde(default)]
+    pub rho: Option<f64>,
+    /// Shock bound in 30 m σ units: `shock <= k_cap_sigma·σ30`. Default 4.
+    #[serde(default)]
+    pub k_cap_sigma: Option<f64>,
+    /// An unconfirmed lead move adds at most `cap_x` horizon gates. Default 0 (nothing).
+    #[serde(default)]
+    pub cap_x: Option<f64>,
+    /// Lead providers counted at full size when confirmed. Default Binance + Bybit perps.
+    #[serde(default)]
+    pub liquid_leads: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -4632,6 +4665,20 @@ mod tests {
         assert!(
             serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {bogus: 1}\n")).is_err(),
             "an unknown velocity_conf key must be refused"
+        );
+        assert!(vc.shock_r3.is_none(), "shock_r3 off by default");
+        let r3: SignedQuotesYml = serde_yml::from_str(&base(
+            "velocity_conf: {enabled: true, lanes: ['ETH-USDC'], shock_r3: {enabled: true, lanes: ['ETH-USDC'], hold_ms: 250, liquid_leads: [binance_futures]}}\n",
+        ))
+        .expect("shock_r3 parses");
+        let r3 = r3.velocity_conf.expect("present").shock_r3.expect("shock_r3 present");
+        assert!(r3.enabled);
+        assert_eq!(r3.hold_ms, Some(250.0));
+        assert_eq!(r3.rho, None);
+        assert_eq!(r3.liquid_leads, Some(vec!["binance_futures".to_string()]));
+        assert!(
+            serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {shock_r3: {bogus: 1}}\n")).is_err(),
+            "an unknown shock_r3 key must be refused"
         );
         assert_eq!(
             feeds.iter().map(|f| f.symbol.as_str()).collect::<Vec<_>>(),

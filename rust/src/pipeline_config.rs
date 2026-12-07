@@ -530,15 +530,17 @@ pub struct VelocityConfYml {
     #[serde(default)]
     pub shock_r3: Option<ShockR3Yml>,
     /// Cap on the spike test's robust scale as a multiple of its gate floor:
-    /// `scale = clamp(1.4826·MAD, floor, cap·floor)`. Absent = no cap (today). Valid 1.0..=20.0.
-    /// ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at boot. Roll
-    /// the new binary on every seat first, add the key to configs after.
+    /// `scale = clamp(1.4826·MAD, floor, cap·floor)`. Absent = no cap. Range 1.0..=20.0, enforced
+    /// by the consumer (nx-rates `validate_velocity_conf`), not here.
+    /// ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at boot, and a
+    /// binary that does not read it yet ignores it. Add the key to a config only once every seat
+    /// runs a binary that reads it.
     #[serde(default)]
     pub spike_scale_cap: Option<f64>,
-    /// A lead-venue series is kept only if its weight is at least this share of the largest lead
-    /// candidate's weight for the same base asset. Absent or 0 = every series kept (today). Valid
-    /// 0.0..=1.0. ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at
-    /// boot. Roll the new binary on every seat first, add the key to configs after.
+    /// RESERVED until the lead-weight gate lands in the consumer (no reader yet: a set value has
+    /// no effect). Intended meaning: a lead-venue series is kept only if its weight is at least
+    /// this share of the largest lead candidate's weight for the same base asset; absent or 0 =
+    /// every series kept; range 0.0..=1.0, enforced by the consumer. Same roll order as above.
     #[serde(default)]
     pub lead_min_w_share: Option<f64>,
 }

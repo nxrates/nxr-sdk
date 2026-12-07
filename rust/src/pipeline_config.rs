@@ -529,6 +529,18 @@ pub struct VelocityConfYml {
     /// `shock_r3:` at boot. Roll images first, add the key to configs after.
     #[serde(default)]
     pub shock_r3: Option<ShockR3Yml>,
+    /// Cap on the spike test's robust scale as a multiple of its gate floor:
+    /// `scale = clamp(1.4826·MAD, floor, cap·floor)`. Absent = no cap (today). Valid 1.0..=20.0.
+    /// ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at boot. Roll
+    /// the new binary on every seat first, add the key to configs after.
+    #[serde(default)]
+    pub spike_scale_cap: Option<f64>,
+    /// A lead-venue series is kept only if its weight is at least this share of the largest lead
+    /// candidate's weight for the same base asset. Absent or 0 = every series kept (today). Valid
+    /// 0.0..=1.0. ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at
+    /// boot. Roll the new binary on every seat first, add the key to configs after.
+    #[serde(default)]
+    pub lead_min_w_share: Option<f64>,
 }
 
 /// `velocity_conf.shock_r3`: r3 instant shock, off by default. Own keys (`z_s`, `c_s`, `hl_s`,
@@ -4683,6 +4695,27 @@ mod tests {
         assert!(
             serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {bogus: 1}\n")).is_err(),
             "an unknown velocity_conf key must be refused"
+        );
+        // The two new keys are absent by default, parse once set, and a typo of either is refused.
+        assert!(
+            vc.spike_scale_cap.is_none() && vc.lead_min_w_share.is_none(),
+            "new keys off by default"
+        );
+        let set: SignedQuotesYml = serde_yml::from_str(&base(
+            "velocity_conf: {enabled: true, z_c: 0.4, lanes: ['WMON-USDC'], spike_scale_cap: 3.0, lead_min_w_share: 0.02}\n",
+        ))
+        .expect("spike_scale_cap and lead_min_w_share parse");
+        let set = set.velocity_conf.expect("present");
+        assert_eq!((set.spike_scale_cap, set.lead_min_w_share), (Some(3.0), Some(0.02)));
+        assert!(
+            serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {spike_cap: 3.0}\n"))
+                .is_err(),
+            "a typo of spike_scale_cap must be refused"
+        );
+        assert!(
+            serde_yml::from_str::<SignedQuotesYml>(&base("velocity_conf: {lead_min_share: 0.02}\n"))
+                .is_err(),
+            "a typo of lead_min_w_share must be refused"
         );
         assert!(vc.shock_r3.is_none(), "shock_r3 off by default");
         let r3: SignedQuotesYml = serde_yml::from_str(&base(

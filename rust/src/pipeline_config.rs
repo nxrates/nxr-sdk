@@ -472,7 +472,7 @@ fn default_true() -> bool {
 ///
 /// Stage 1: widening only (`final conf = max(legacy, velocity)`), volatile lanes only. The
 /// velocity conf is a PROPOSER-SIDE OVERSTATEMENT: cosigners keep their legacy understatement
-/// check and the on-chain halt ceiling UNCHANGED (no velocity/shock cap: an honest shock can
+/// check and the on-chain halt ceiling UNCHANGED (no cap on the signed conf: an honest shock can
 /// exceed any cap and would black out the blob). The proposer caps the EWMA part at
 /// `k_hi·σ_ref·√τ` and clamps the total at `min(ci ceiling, halt)`. No determinism is required
 /// across seats. Absent = off, byte-identical.
@@ -530,8 +530,11 @@ pub struct VelocityConfYml {
     #[serde(default)]
     pub shock_r3: Option<ShockR3Yml>,
     /// Cap on the spike test's robust scale as a multiple of its gate floor:
-    /// `scale = clamp(1.4826·MAD, floor, cap·floor)`. Absent = no cap. Range 1.0..=20.0, enforced
-    /// by the consumer (nx-rates `validate_velocity_conf`), not here.
+    /// `scale = clamp(1.4826·MAD, floor, cap·floor)`. Absent = no cap. Must be finite and within
+    /// 1.0..=20.0. The consumer MUST enforce that range (nx-rates `validate_velocity_conf`), not
+    /// this crate. Do not set this key in any config until a consumer build that reads and
+    /// validates it is live: older consumers refuse unknown keys, and a consumer that ignores it
+    /// would silently run uncapped or with its built-in cap.
     /// ROLL ORDER: `deny_unknown_fields`; a binary built before this key refuses it at boot, and a
     /// binary that does not read it yet ignores it. Add the key to a config only once every seat
     /// runs a binary that reads it.
@@ -539,8 +542,10 @@ pub struct VelocityConfYml {
     pub spike_scale_cap: Option<f64>,
     /// RESERVED until the lead-weight gate lands in the consumer (no reader yet: a set value has
     /// no effect). Intended meaning: a lead-venue series is kept only if its weight is at least
-    /// this share of the largest lead candidate's weight for the same base asset; absent or 0 =
-    /// every series kept; range 0.0..=1.0, enforced by the consumer. Same roll order as above.
+    /// this share of the largest lead candidate's weight for the same base asset; absent = 0 =
+    /// gate off, every series kept. Must be finite and within 0.0..=1.0, enforced by the consumer.
+    /// Do not add to any config until the consumer reader lands (no binary reads it yet).
+    /// Same roll order as above.
     #[serde(default)]
     pub lead_min_w_share: Option<f64>,
 }

@@ -4582,7 +4582,7 @@ mod shock_tests {
         let (on, pon) = compute_vwap_shock_into(TICKER, es.iter(), STALE, k, now, &cfg(true), None).unwrap();
         assert_eq!(on.bid.to_bits(), off.bid.to_bits());
         assert_eq!(on.ask.to_bits(), off.ask.to_bits());
-        assert_eq!(on.ci, off.ci);
+        assert_eq!({ on.ci }, { off.ci });
         assert_eq!(pon.n_eff.to_bits(), poff.n_eff.to_bits());
         assert_eq!(pon.dispersion.to_bits(), poff.dispersion.to_bits());
         let (plain, _) = compute_vwap_shock_into(TICKER, es.iter(), STALE, k, now, &cfg(false), None).unwrap();
@@ -4606,7 +4606,7 @@ mod shock_tests {
             let (idx, prof) = compute_vwap_shock_into(TICKER, order.iter().copied(), STALE, k, now, &c, None).unwrap();
             assert_eq!(idx.bid.to_bits(), fwd.0.bid.to_bits());
             assert_eq!(idx.ask.to_bits(), fwd.0.ask.to_bits());
-            assert_eq!(idx.ci, fwd.0.ci);
+            assert_eq!({ idx.ci }, { fwd.0.ci });
             assert_eq!(prof.n_eff.to_bits(), fwd.1.n_eff.to_bits());
             assert_eq!(prof.dispersion.to_bits(), fwd.1.dispersion.to_bits());
         }

@@ -2476,8 +2476,11 @@ mod venue_stamp_tests {
     use mitch::header::MitchHeader;
     use mitch::common::message_type;
 
+    /// Header time is the 2010-based u48 mts: pre-2010 epoch ms saturate to 0, so fixtures sit past 2010.
+    const QUOTE_MS: i64 = mitch::timestamp::EPOCH_MS + 1_000_000;
+
     fn hdr(flags: u8, reserved: [u8; 4]) -> MitchHeader {
-        let mut h = MitchHeader::new(message_type::INDEX, 42, mitch::timestamp::from_epoch_ms(1_000_000), 1);
+        let mut h = MitchHeader::new(message_type::INDEX, 42, mitch::timestamp::from_epoch_ms(QUOTE_MS), 1);
         h.flags |= flags;
         h._reserved = reserved;
         h
@@ -2486,7 +2489,7 @@ mod venue_stamp_tests {
     /// New forwarder -> new seat: venue time and the 16-bit send delta both round-trip.
     #[test]
     fn new_frame_round_trips() {
-        let (now, quote, venue) = (5_000_000u64, 1_000_000u64, 999_960i64);
+        let (now, quote, venue) = (5_000_000u64, QUOTE_MS as u64, QUOTE_MS - 40);
         let h = hdr(FLAG_VENUE_STAMP, venue_stamp(now, quote, venue));
         let packed = h.pack();
         let back = MitchHeader::unpack(&packed).unwrap();
@@ -2510,11 +2513,11 @@ mod venue_stamp_tests {
     /// untouched, and the old 32-bit stamp read is merely wrong (a metric, not a parse).
     #[test]
     fn new_frame_parses_on_old_seat() {
-        let h = hdr(FLAG_VENUE_STAMP, venue_stamp(5_000_000, 1_000_000, 999_900));
+        let h = hdr(FLAG_VENUE_STAMP, venue_stamp(5_000_000, QUOTE_MS as u64, QUOTE_MS - 100));
         let packed = h.pack();
         let old = MitchHeader::unpack(&packed).unwrap();
         assert_eq!(old.provider_id(), 42);
-        assert_eq!(mitch::timestamp::to_epoch_ms(old.get_timestamp()), 1_000_000);
+        assert_eq!(mitch::timestamp::to_epoch_ms(old.get_timestamp()), QUOTE_MS);
         // The old decoder compares the whole reserved word; it never errors.
         let _ = old._reserved;
     }

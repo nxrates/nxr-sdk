@@ -5001,9 +5001,9 @@ mod shock_tests {
             .iter()
             .map(|e| {
                 let mut x = *e;
-                x.last_update += shift;
-                x.live_at += shift;
-                x.change_at += shift;
+                x.last_update = x.last_update + shift;
+                x.live_at = x.live_at + shift;
+                x.change_at = x.change_at + shift;
                 x
             })
             .collect();

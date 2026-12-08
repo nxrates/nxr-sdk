@@ -676,6 +676,9 @@ pub struct ProviderEntry {
     pub venue_ms: i64,
     /// Provider identity, so the shock's canonical order is a total order on every seat.
     pub provider_id: u16,
+    /// Direction of the leg's last venue move (+1/-1/0), kept by the caller's ring past `W` so a
+    /// held step still points the shock after its window move has aged out.
+    pub move_dir: f64,
     /// The leg's own move over the shock window `W`, `ln(mid_now / mid_at(now−W))`,
     /// computed by the caller from its per-leg `(source_ts, mid)` ring. 0 = flat.
     /// Kept as an input so the SDK stays pure and every seat sees the same value.
@@ -709,6 +712,7 @@ impl ProviderEntry {
             exchange: 0,
             venue_ms: 0,
             provider_id: 0,
+            move_dir: 0.0,
             move_w: 0.0,
         }
     }
@@ -1593,7 +1597,16 @@ fn shock_state(
     }
     let lvl = |i: usize| (entries[i].index.mid() / mid0).ln();
     let lvl_mean = venue.iter().map(|&i| entries[i].base_weight * lvl(i)).sum::<f64>() / bw;
-    let dir = if lvl_mean.abs() > 1e-12 { lvl_mean.signum() } else { mv_c.signum() };
+    // Direction: the window move while it exists, else the legs' retained last-move direction
+    // (a held step past `W`), else the level skew. The first two are venue-event facts.
+    let dir_hint: f64 = venue.iter().map(|&i| entries[i].base_weight * entries[i].move_dir).sum();
+    let dir = if mv_c.abs() >= 0.25 * cfg.floor_bp * 1e-4 {
+        mv_c.signum()
+    } else if dir_hint.abs() > 0.0 {
+        dir_hint.signum()
+    } else {
+        lvl_mean.signum()
+    };
     if dir == 0.0 {
         return None;
     }
@@ -1724,10 +1737,13 @@ fn shock_state(
     let s_eff0 = s_time + (s_full - s_time) * keep;
     // E: the shock's own displacement may never exceed `min(k_cap·thr, the leaders' move)`.
     // Past `W` that move is the remaining level gap, so the bound tightens as laggers converge.
-    let leaders_move = lagger_level.map_or_else(
-        || leaders.iter().map(|&i| dir * entries[i].move_w).fold(0.0f64, f64::max),
-        |l| if l > 0.0 { (dir * (leader_level / l).ln()).max(0.0) } else { 0.0 },
-    );
+    // "The leaders' move" is the room left between the current composite and the leaders'
+    // level, so the mark can at most meet them (never overshoot).
+    let leaders_move = if lagger_level.is_some() {
+        (dir * (leader_level / mid_ref - 1.0)).max(0.0)
+    } else {
+        leaders.iter().map(|&i| dir * entries[i].move_w).fold(0.0f64, f64::max)
+    };
     let cap = (cfg.k_cap * thr).min(leaders_move);
     if !(cap > 0.0) {
         return None;
@@ -1745,11 +1761,11 @@ fn shock_state(
         return None;
     }
     let factors: Vec<f64> = (0..entries.len()).map(|i| factor(i, s_eff)).collect();
-    Some(Shock { strength: s_eff, factors, disp: rel })
+    Some(Shock { strength: s_eff, factors, disp: rel.min(cap) })
 }
 
 /// Canonical sort key of a leg: every field the blend reads, as bits.
-fn canon_key(e: &ProviderEntry) -> [u64; 16] {
+fn canon_key(e: &ProviderEntry) -> [u64; 17] {
     [
         e.index.bid.to_bits(),
         e.index.ask.to_bits(),
@@ -1764,6 +1780,7 @@ fn canon_key(e: &ProviderEntry) -> [u64; 16] {
         e.carry.lone.to_bits(),
         u64::from(e.injected) | (u64::from(e.mapped) << 1),
         e.move_w.to_bits(),
+        e.move_dir.to_bits(),
         e.venue_ms as u64,
         u64::from(e.exchange),
         u64::from(e.provider_id),
@@ -1831,12 +1848,21 @@ where
         return Some((plain, prof));
     };
     let shares = shock_shares(&canon_rows, &canon, &shock.factors, cfg.max_share);
-    let delta: f64 = canon_rows
+    let mut delta: f64 = canon_rows
         .iter()
         .zip(&shares)
         .zip(&canon)
         .map(|((r, n), e)| (n - r.share) * e.index.mid())
         .sum();
+    // E: the mark itself may never move past the capped displacement, whatever the share
+    // non-linearity did to the strength scaling above.
+    let mid_ref = (plain.bid + plain.ask) * 0.5;
+    if delta != 0.0 && mid_ref > 0.0 {
+        let rel = delta.signum() * delta / mid_ref;
+        if rel > shock.disp {
+            delta *= shock.disp / rel;
+        }
+    }
     let mut out = plain;
     out.bid += delta;
     out.ask += delta;
@@ -4926,6 +4952,7 @@ mod shock_tests {
         e.provider_id = pid(provider);
         e.venue_ms = now_ms - age_ms as i64;
         e.move_w = mv;
+        e.move_dir = mv.signum();
         e
     }
 
@@ -5109,7 +5136,9 @@ mod shock_tests {
                 .collect();
             let mv = if dt <= 600 { step } else { 0.0 };
             for p in ["okx_swap", "bybit_swap", "kraken_swap", "gate_swap"] {
-                es.push(leg(now, now_ms, new, 20, mv, p));
+                let mut e = leg(now, now_ms, new, 20, mv, p);
+                e.move_dir = 1.0; // the ring's retained direction: the step was UP
+                es.push(e);
             }
             let plain = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid();
             let m = shock(&es, now, now_ms, &c, Some(&onset)).map_or(plain, |x| x.0.mid());

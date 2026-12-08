@@ -86,6 +86,51 @@ pub const FLAG_REAFFIRM: u8 = 0b0000_0100;
 /// composite, where bit 4 is [`FLAG_IDX_HEALED`].
 pub const FLAG_CARRY: u8 = 0b0001_0000;
 
+/// MITCH HEADER flag bit 7 (the header's flag space, distinct from `Index.flags`): the
+/// header's 4 reserved bytes carry BOTH the forwarder send stamp (low 16 bits, epoch ms)
+/// and the VENUE event lag (`quote_ms - venue_ms`, i16 ms, high 16 bits). Absolute time
+/// stays in the header timestamp, which IS the forwarder quote time, so the frame is still
+/// exactly 56 bytes: an old seat ignores the bit and parses the frame unchanged (it reads
+/// the reserved word as a whole and merely mis-reports the hop-3 metric), and an old
+/// forwarder leaves the bit clear, which a new seat reads as "no venue stamp".
+pub const FLAG_VENUE_STAMP: u8 = 0b1000_0000;
+
+/// Pack the venue event stamp into the header's reserved bytes (see [`FLAG_VENUE_STAMP`]).
+/// The lag is clamped to i16 ms; a frame older than that is already past every age gate.
+pub fn venue_stamp(now_ms: u64, quote_ms: u64, venue_ms: i64) -> [u8; 4] {
+    let send = (now_ms as u16).max(1);
+    let lag = (quote_ms as i64 - venue_ms).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+    let mut b = [0u8; 4];
+    b[..2].copy_from_slice(&send.to_le_bytes());
+    b[2..].copy_from_slice(&lag.to_le_bytes());
+    b
+}
+
+/// Venue event time of a frame, when its header carries [`FLAG_VENUE_STAMP`].
+pub fn venue_ms(header_flags: u8, reserved: [u8; 4], quote_ms: i64) -> Option<i64> {
+    (header_flags & FLAG_VENUE_STAMP != 0)
+        .then(|| quote_ms - i64::from(i16::from_le_bytes([reserved[2], reserved[3]])))
+}
+
+/// Hop-3 delta (receiver minus forwarder send) for either stamp form. Venue-stamped frames
+/// carry a 16-bit send counter (wraps at 65.5 s, far past any admissible frame age); legacy
+/// frames the 32-bit one.
+pub fn send_core_delta_hdr(header_flags: u8, reserved: [u8; 4], now_ms: u64) -> Option<i64> {
+    if header_flags & FLAG_VENUE_STAMP != 0 {
+        let send = u16::from_le_bytes([reserved[0], reserved[1]]);
+        return (send != 0).then(|| i64::from((now_ms as u16).wrapping_sub(send) as i16));
+    }
+    send_core_delta_legacy(reserved, now_ms)
+}
+
+/// Legacy 32-bit stamp delta; `[0; 4]` = no stamp.
+pub fn send_core_delta_legacy(reserved: [u8; 4], now_ms: u64) -> Option<i64> {
+    if reserved == [0; 4] {
+        return None;
+    }
+    Some(i64::from((now_ms as u32).wrapping_sub(u32::from_le_bytes(reserved)) as i32))
+}
+
 /// `Index.flags` bit 3: LEGACY (pre-2026-07-25 cutover) — this INDEX record's
 /// `confidence` byte (Index body offset 36) carries a continuous freshness
 /// FRACTION (`f = byte / 255 ∈ [0,1]`, ~1 when all providers fresh) rather than
@@ -2424,3 +2469,61 @@ mod storable_tests {
     }
 }
 
+
+#[cfg(test)]
+mod venue_stamp_tests {
+    use super::*;
+    use mitch::header::MitchHeader;
+    use mitch::common::message_type;
+
+    fn hdr(flags: u8, reserved: [u8; 4]) -> MitchHeader {
+        let mut h = MitchHeader::new(message_type::INDEX, 42, mitch::timestamp::from_epoch_ms(1_000_000), 1);
+        h.flags |= flags;
+        h._reserved = reserved;
+        h
+    }
+
+    /// New forwarder -> new seat: venue time and the 16-bit send delta both round-trip.
+    #[test]
+    fn new_frame_round_trips() {
+        let (now, quote, venue) = (5_000_000u64, 1_000_000u64, 999_960i64);
+        let h = hdr(FLAG_VENUE_STAMP, venue_stamp(now, quote, venue));
+        let packed = h.pack();
+        let back = MitchHeader::unpack(&packed).unwrap();
+        assert_eq!(venue_ms(back.flags, back._reserved, quote as i64), Some(venue));
+        assert_eq!(send_core_delta_hdr(back.flags, back._reserved, now + 7), Some(7));
+        assert_eq!(back.provider_id(), 42, "routing unchanged");
+        assert_eq!(mitch::timestamp::to_epoch_ms(back.get_timestamp()), quote, "quote time unchanged");
+    }
+
+    /// Old forwarder -> new seat: no flag, no venue time, legacy 32-bit stamp still works.
+    #[test]
+    fn old_frame_has_no_venue_stamp() {
+        let stamp = (1_000_000u32).to_le_bytes();
+        let h = hdr(0, stamp);
+        let back = MitchHeader::unpack(&h.pack()).unwrap();
+        assert_eq!(venue_ms(back.flags, back._reserved, 1_000_000), None);
+        assert_eq!(send_core_delta_hdr(back.flags, back._reserved, 1_000_007), Some(7));
+    }
+
+    /// New frame -> OLD seat decoder: the header still unpacks, routing and quote time are
+    /// untouched, and the old 32-bit stamp read is merely wrong (a metric, not a parse).
+    #[test]
+    fn new_frame_still_parses_on_an_old_seat() {
+        let h = hdr(FLAG_VENUE_STAMP, venue_stamp(5_000_000, 1_000_000, 999_900));
+        let packed = h.pack();
+        let old = MitchHeader::unpack(&packed).unwrap();
+        assert_eq!(old.provider_id(), 42);
+        assert_eq!(mitch::timestamp::to_epoch_ms(old.get_timestamp()), 1_000_000);
+        // The old decoder compares the whole reserved word; it never errors.
+        let _ = old._reserved;
+    }
+
+    /// A frame with no reserved bytes at all (very old forwarder) reads "no stamp".
+    #[test]
+    fn absent_stamp_is_none() {
+        let h = hdr(0, [0; 4]);
+        assert_eq!(send_core_delta_hdr(h.flags, h._reserved, 9_999), None);
+        assert_eq!(venue_ms(h.flags, h._reserved, 9_999), None);
+    }
+}

@@ -5129,7 +5129,7 @@ mod shock_tests {
         let c = cfg(true);
         let es1 = seat_book(base, now_ms, 0.0010);
         let offsets = [10u64, 50, 20, 40, 30, 15, 45, 25, 35];
-        let mut es2: Vec<ProviderEntry> = es1
+        let es2: Vec<ProviderEntry> = es1
             .iter()
             .enumerate()
             .map(|(i, e)| {

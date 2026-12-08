@@ -2493,7 +2493,7 @@ mod venue_stamp_tests {
         assert_eq!(venue_ms(back.flags, back._reserved, quote as i64), Some(venue));
         assert_eq!(send_core_delta_hdr(back.flags, back._reserved, now + 7), Some(7));
         assert_eq!(back.provider_id(), 42, "routing unchanged");
-        assert_eq!(mitch::timestamp::to_epoch_ms(back.get_timestamp()), quote, "quote time unchanged");
+        assert_eq!(mitch::timestamp::to_epoch_ms(back.get_timestamp()), quote as i64, "quote time unchanged");
     }
 
     /// Old forwarder -> new seat: no flag, no venue time, legacy 32-bit stamp still works.
@@ -2509,7 +2509,7 @@ mod venue_stamp_tests {
     /// New frame -> OLD seat decoder: the header still unpacks, routing and quote time are
     /// untouched, and the old 32-bit stamp read is merely wrong (a metric, not a parse).
     #[test]
-    fn new_frame_still_parses_on_an_old_seat() {
+    fn new_frame_parses_on_old_seat() {
         let h = hdr(FLAG_VENUE_STAMP, venue_stamp(5_000_000, 1_000_000, 999_900));
         let packed = h.pack();
         let old = MitchHeader::unpack(&packed).unwrap();

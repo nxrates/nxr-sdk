@@ -2507,6 +2507,9 @@ pub struct CexsYml {
     /// The one cap on a live leg's final share (`tdwap::Concentration`).
     #[serde(default)]
     pub concentration: crate::tdwap::Concentration,
+    /// Composite index-shock blend (`tdwap::IndexShockCfg`), OFF by default.
+    #[serde(default)]
+    pub index_shock: crate::tdwap::IndexShockCfg,
 }
 
 /// Flat-book re-affirm cadence (ms) the forwarders ran before the `cexs.reaffirm_ms` key existed:

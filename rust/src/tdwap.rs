@@ -1556,7 +1556,6 @@ fn shock_state(
         }
     }
     if !(b > 0.0 && kernel.sigma.is_finite() && kernel.sigma > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: base"); }
         return None;
     }
     let s_ref = sb / b;
@@ -1565,7 +1564,6 @@ fn shock_state(
         .collect();
     let bw: f64 = live.iter().map(|&i| entries[i].base_weight).sum();
     if !(bw > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: live"); }
         return None;
     }
     let mv_c = live.iter().map(|&i| entries[i].base_weight * entries[i].move_w).sum::<f64>() / bw;
@@ -1577,7 +1575,6 @@ fn shock_state(
         .filter(|&i| !entries[i].injected && !entries[i].carried() && entries[i].venue_ms != 0)
         .collect();
     if venue.is_empty() {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: venue"); }
         return None;
     }
     let mut dev_src: Vec<f64> = venue.iter().map(|&i| entries[i].move_w - mv_c).collect();
@@ -1588,7 +1585,6 @@ fn shock_state(
         .max(cfg.k_disp * mad)
         .max(cfg.floor_bp * 1e-4);
     if !(thr.is_finite() && thr > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: thr"); }
         return None;
     }
     // LEVEL axis: after the move scrolls out of `W` the window move is 0, but a held step
@@ -1597,7 +1593,6 @@ fn shock_state(
     let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
     let mid0 = weighted_median(&mut mids_v);
     if !(mid0.is_finite() && mid0 > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: mid0"); }
         return None;
     }
     let lvl = |i: usize| (entries[i].index.mid() / mid0).ln();
@@ -1613,7 +1608,6 @@ fn shock_state(
         lvl_mean.signum()
     };
     if dir == 0.0 {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: dir"); }
         return None;
     }
     // A leader is a leg the move carried (window axis) or one standing on the leading side
@@ -1627,7 +1621,6 @@ fn shock_state(
         })
         .collect();
     if leaders.is_empty() {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: leaders"); }
         return None;
     }
     let opposing: Vec<usize> = venue
@@ -1705,7 +1698,6 @@ fn shock_state(
     };
     let gate = gate_groups.min(gate_mass).min(veto);
     if !(gate > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: gate"); }
         return None;
     }
     let peak = leaders
@@ -1713,7 +1705,6 @@ fn shock_state(
         .map(|&i| ramp(dir * (entries[i].move_w - mv_c), thr).max((dir * lvl(i) / thr).clamp(0.0, 1.0)))
         .fold(0.0f64, f64::max);
     if !(peak > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: peak"); }
         return None;
     }
     let factor = |i: usize, s: f64| -> f64 {
@@ -1755,13 +1746,11 @@ fn shock_state(
     };
     let cap = (cfg.k_cap * thr).min(leaders_move);
     if !(cap > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: cap"); }
         return None;
     }
     let mut s_eff = s_eff0;
     let mut rel = dir * delta_at(s_eff) / mid_ref;
     if !(rel >= 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: rel0"); }
         return None;
     }
     if rel > cap {
@@ -1769,7 +1758,6 @@ fn shock_state(
         rel = dir * delta_at(s_eff) / mid_ref;
     }
     if !(rel > 0.0) {
-        if true { #[cfg(test)] eprintln!("SHOCK NONE: rel1"); }
         return None;
     }
     let factors: Vec<f64> = (0..entries.len()).map(|i| factor(i, s_eff)).collect();
@@ -1829,7 +1817,9 @@ where
     // F: pre-gate on the per-leg window move — no leg past the floor means no shock work
     // at all: one composite, in the caller's order, no sort.
     let floor = cfg.floor_bp * 1e-4;
-    if orig.iter().all(|e| e.move_w.abs() < floor) {
+    // A retained move direction means a held step is still in play after its window move
+    // aged out, so it must pass the pre-gate too.
+    if orig.iter().all(|e| e.move_w.abs() < floor && e.move_dir == 0.0) {
         return composite_core(ticker_id, orig.iter().copied(), stale_threshold_secs, kernel, now, sink);
     }
     // One composite, caller order; a shock permutes its rows instead of recomputing it.

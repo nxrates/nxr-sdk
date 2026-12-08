@@ -2008,8 +2008,19 @@ impl PipelineYml {
         use anyhow::Context;
         let s = std::fs::read_to_string(path)
             .with_context(|| format!("read pipeline yaml {}", path.display()))?;
-        let parsed = serde_yml::from_str::<Self>(&s)
+        let mut parsed = serde_yml::from_str::<Self>(&s)
             .with_context(|| format!("parse pipeline yaml {}", path.display()))?;
+        // `cexs.index_shock` is validated HERE, at load, not lazily at first use. An invalid
+        // block is logged loudly and the blend is forced DISABLED: a typo must never widen the
+        // mark, and fail-safe off is cheaper than refusing boot on every seat.
+        if let Err(e) = parsed.cexs.index_shock.validate() {
+            tracing::error!(
+                config = %path.display(),
+                err = %e,
+                "cexs.index_shock invalid: blend DISABLED (fail-safe)"
+            );
+            parsed.cexs.index_shock.enabled = false;
+        }
         // `cexs.assets` IS the crypto universe: a token there that an equity or
         // commodity row also holds must be pinned CR, or it stores under that id.
         let clashes = crate::resolve::unpinned_clashes(

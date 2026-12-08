@@ -1584,16 +1584,18 @@ fn shock_state(
     if !(thr.is_finite() && thr > 0.0) {
         return None;
     }
-    let candidate = |dir: f64| {
-        fresh.iter().copied().filter(move |&i| entries[i].exchange != 0 && dir * (entries[i].move_w - mv_c) >= thr)
-    };
-    let up: f64 = candidate(1.0).map(|i| entries[i].base_weight).sum();
-    let dn: f64 = candidate(-1.0).map(|i| entries[i].base_weight).sum();
-    if !(up.max(dn) > 0.0) {
+    // The sign is the direction the composite itself moved over `W`. Choosing it by which side
+    // holds more base mass would let quiet legs (whose excess is the composite move) outvote the
+    // legs that actually moved and flip a spike into a retrace.
+    let dir = mv_c.signum();
+    if dir == 0.0 {
         return None;
     }
-    let dir = if up >= dn { 1.0 } else { -1.0 };
-    let leaders: Vec<usize> = candidate(dir).collect();
+    let leaders: Vec<usize> = fresh
+        .iter()
+        .copied()
+        .filter(|&i| entries[i].exchange != 0 && dir * (entries[i].move_w - mv_c) >= thr)
+        .collect();
     if leaders.is_empty() {
         return None;
     }
@@ -4867,6 +4869,16 @@ mod shock_tests {
         es
     }
 
+    /// Same shape as [`micro_book`] but every moving leg on its OWN exchange, so no two entries
+    /// share a canonical sort key and the seat comparison is a true total order.
+    fn seat_book(now: Instant, mv: f64) -> Vec<ProviderEntry> {
+        let mut es: Vec<ProviderEntry> = (0..5).map(|i| leg(now, 100.0, 300, 0.0, &format!("v{i}_spot"))).collect();
+        for p in ["okx_swap", "bybit_swap", "kraken_swap", "gate_swap"] {
+            es.push(leg(now, 100.0 * (1.0 + mv), 40, mv, p));
+        }
+        es
+    }
+
     /// Calm with a persistent 2 bp basis, sub-bp steps and jittered cadence, plus one wide-tick venue:
     /// nothing clears the threshold, so feature-on equals feature-off bit for bit.
     #[test]
@@ -4994,7 +5006,7 @@ mod shock_tests {
         let base = Instant::now() + Duration::from_secs(10);
         let k = Kernel::MAJOR;
         let c = cfg(true);
-        let es1 = micro_book(base, 0.0010);
+        let es1 = seat_book(base, 0.0010);
         let shift = ms(37);
         let es2: Vec<ProviderEntry> = es1
             .iter()

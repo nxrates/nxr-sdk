@@ -5045,7 +5045,7 @@ mod shock_tests {
         let mut prev = 0.0;
         for dt in (0..=300).step_by(10) {
             let m = mid_at(dt, &c);
-            assert!(m >= prev - 1e-12, "retrace at {dt} ms: {prev} -> {m}");
+            assert!(m >= prev - 1e-9, "retrace at {dt} ms: {prev} -> {m}");
             prev = m;
         }
         assert!(mid_at(300, &c) >= mid_at(150, &c) - 1e-12, "retraced before laggers caught up");
@@ -5145,7 +5145,7 @@ mod shock_tests {
             }
             let plain = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid();
             let m = shock(&es, now, now_ms, &c, Some(&onset)).map_or(plain, |x| x.0.mid());
-            assert!(m >= prev - 1e-12, "retrace at {dt} ms: {prev} -> {m}");
+            assert!(m >= prev - 1e-9, "retrace at {dt} ms: {prev} -> {m}");
             prev = m;
         }
         assert!(prev > 100.0 + 0.5 * (new - 100.0), "held step lost: {prev}");

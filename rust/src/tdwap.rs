@@ -1617,7 +1617,8 @@ fn shock_state(
         .copied()
         .filter(|&i| {
             entries[i].exchange != 0
-                && (dir * (entries[i].move_w - mv_c) >= thr || dir * lvl(i) >= 0.5 * thr)
+                && (dir * (entries[i].move_w - mv_c) >= thr
+                    || (dir * lvl(i) >= 0.5 * thr && dir * entries[i].move_dir > 0.0))
         })
         .collect();
     if leaders.is_empty() {

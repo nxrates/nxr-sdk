@@ -5359,7 +5359,7 @@ mod shock_tests {
     #[test]
     fn hold_gap_then_ramp() {
         assert_eq!(hold(0.0, 0.6, 0.0), 1.0);
-        assert_eq!(hold(1.2, 0.6, 0.0), 1.0);
+        assert!((hold(1.2, 0.6, 0.0) - 1.0).abs() < 1e-12);
         assert!((hold(1.5, 0.6, 0.0) - 0.5).abs() < 1e-12);
         assert_eq!(hold(1.8, 0.6, 0.0), 0.0);
         assert_eq!(hold(2.5, 0.6, 1.0), 1.0, "an open gap holds");

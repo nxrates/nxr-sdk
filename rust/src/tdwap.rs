@@ -5215,6 +5215,32 @@ mod shock_tests {
         assert_eq!(p.shock_strength, 0.0);
     }
 
+    /// A leg without a venue stamp never leads: with the stamps gone the four would-be leaders
+    /// cannot fire, and the mark is the plain composite bit for bit.
+    #[test]
+    fn unstamped_leg_never_leads() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let mut es = micro_book(now, NOW_MS, 0.0010);
+        for e in es.iter_mut().skip(5) {
+            e.venue_ms = 0;
+        }
+        let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true), None).unwrap();
+        assert_eq!(p.shock_strength, 0.0);
+        assert_eq!(bits(&on), bits(&off));
+    }
+
+    /// E: with two exchanges the ceiling still binds: a boosted group stops at `max_share`.
+    #[test]
+    fn two_groups_cap_binds() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let a = leg(now, NOW_MS, 100.0, 40, 0.0, "a_spot");
+        let b = leg(now, NOW_MS, 100.0, 40, 0.0, "b_spot");
+        let rows = [LegShare { share: 0.5, ..LegShare::ZERO }; 2];
+        let s = shock_shares(&rows, &[&a, &b], &[10.0, 1.0], 0.5);
+        assert!((s[0] - 0.5).abs() < 1e-9 && (s[1] - 0.5).abs() < 1e-9, "{s:?}");
+    }
+
     #[test]
     fn index_shock_defaults() {
         assert!(!IndexShockCfg::default().enabled);

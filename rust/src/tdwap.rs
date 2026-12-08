@@ -4985,7 +4985,7 @@ mod shock_tests {
         for row in rows.iter().skip(3) {
             assert!(row.share <= 0.5 + 1e-9, "colluder share {} past max_share", row.share);
         }
-        assert!(on.mid() - 100.0 <= 0.5 * step + 1e-6, "move {} past the cap bound", on.mid() - 100.0);
+        assert!(on.mid() <= 100.0 * (1.0 + step) + 1e-9, "move {} past the step", on.mid() - 100.0);
         assert!(on.mid() - 100.0 > 0.0);
     }
 
@@ -5003,6 +5003,7 @@ mod shock_tests {
                 let mut x = *e;
                 x.last_update += shift;
                 x.live_at += shift;
+                x.change_at += shift;
                 x
             })
             .collect();

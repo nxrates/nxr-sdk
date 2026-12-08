@@ -1704,7 +1704,10 @@ fn shock_state(
     let peak = leaders
         .iter()
         .map(|&i| ramp(dir * (entries[i].move_w - mv_c), thr).max((dir * lvl(i) / thr).clamp(0.0, 1.0)))
-        .fold(0.0f64, f64::max);
+        .fold(0.0f64, f64::max)
+        // While the level hold is active the strength is full: the room cap below then
+        // pins the mark at the leaders' level, constant and monotone as the laggers converge.
+        .max(keep);
     if !(peak > 0.0) {
         return None;
     }
@@ -4955,7 +4958,7 @@ mod shock_tests {
         e.provider_id = pid(provider);
         e.venue_ms = now_ms - age_ms as i64;
         e.move_w = mv;
-        e.move_dir = mv.signum();
+        e.move_dir = if mv > 0.0 { 1.0 } else if mv < 0.0 { -1.0 } else { 0.0 };
         e
     }
 

@@ -1664,8 +1664,8 @@ fn shock_state(
     };
     let leader_level = wmean(&leaders)?;
     let lagger_level = wmean(&laggers);
-    // 1 while the gap clears `thr/2`, then a linear continuous release to 0 as the laggers
-    // reach the leaders (so the mark returns to the composite without a step).
+    // 1 while the gap clears `thr/2`, then falls linearly to 0 as the laggers reach the leaders.
+    // It keeps the hold present; the strength itself is released only at gap 0 (see `s_eff0`).
     let keep = lagger_level.map_or(0.0, |l| {
         if l > 0.0 {
             (dir * (leader_level / l).ln() / (thr / 2.0)).clamp(0.0, 1.0)
@@ -1704,13 +1704,17 @@ fn shock_state(
     if !(gate > 0.0) {
         return None;
     }
-    let peak = leaders
-        .iter()
-        .map(|&i| ramp(dir * (entries[i].move_w - mv_c), thr).max((dir * lvl(i) / thr).clamp(0.0, 1.0)))
-        .fold(0.0f64, f64::max)
-        // While the level hold is active the strength is full: the room cap below then
-        // pins the mark at the leaders' level, constant and monotone as the laggers converge.
-        .max(keep);
+    // While the level hold is alive the strength is full and flat in the gap. With fixed weights
+    // the mark is a mix of leader and lagger levels that only rises as the laggers converge; a
+    // strength that fell with the gap would let the laggers' rise outrun the leaders' pull.
+    let peak = if keep > 0.0 {
+        1.0
+    } else {
+        leaders
+            .iter()
+            .map(|&i| ramp(dir * (entries[i].move_w - mv_c), thr).max((dir * lvl(i) / thr).clamp(0.0, 1.0)))
+            .fold(0.0f64, f64::max)
+    };
     if !(peak > 0.0) {
         return None;
     }
@@ -1741,7 +1745,8 @@ fn shock_state(
             .map(|(k, &i)| ramp(dir * (entries[i].move_w - mv_c), thr) * fade_k(k))
             .fold(0.0f64, f64::max);
     let s_full = gate * peak;
-    let s_eff0 = s_time + (s_full - s_time) * keep;
+    // Held: full strength. Released at gap 0, where every weighting already equals the leaders' level.
+    let s_eff0 = if keep > 0.0 { s_full } else { s_time };
     // E: the shock's own displacement may never exceed `min(k_cap·thr, the leaders' move)`.
     // Past `W` that move is the remaining level gap, so the bound tightens as laggers converge.
     // "The leaders' move" is the room left between the current composite and the leaders'

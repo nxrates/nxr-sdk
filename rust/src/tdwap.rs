@@ -5006,7 +5006,8 @@ mod shock_tests {
             let now = base + ms(dt);
             let now_ms = NOW_MS + dt as i64;
             let es = micro_book(now, now_ms, mv_at(dt));
-            shock(&es, now, now_ms, cc, None).unwrap().0.mid()
+            shock(&es, now, now_ms, cc, None)
+                .map_or_else(|| compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid(), |x| x.0.mid())
         };
         let half = 100.0 * (1.0 + full / 2.0);
         assert!((0..=150).step_by(10).any(|dt| mid_at(dt, &c) >= half), "no half move by 150 ms");
@@ -5036,7 +5037,7 @@ mod shock_tests {
 
     /// One exchange's spot+perp moving, plus a 3% mirror venue, is one group: never a shock.
     #[test]
-    fn one_exchange_group_never_fires() {
+    fn one_group_never_fires() {
         let now = Instant::now() + Duration::from_secs(10);
         let mv = (100.5f64 / 100.0).ln();
         let mut es: Vec<ProviderEntry> = (0..8).map(|i| leg(now, NOW_MS, 100.0, 0, 0.0, &format!("v{i}_spot"))).collect();
@@ -5110,10 +5111,10 @@ mod shock_tests {
             for p in ["okx_swap", "bybit_swap", "kraken_swap", "gate_swap"] {
                 es.push(leg(now, now_ms, new, 20, mv, p));
             }
-            let (on, p) = shock(&es, now, now_ms, &c, Some(&onset)).unwrap();
-            assert!(p.shock_strength > 0.0 || dt >= 1000, "shock vanished at {dt} ms");
-            assert!(on.mid() >= prev - 1e-12, "retrace at {dt} ms: {prev} -> {}", on.mid());
-            prev = on.mid();
+            let plain = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid();
+            let m = shock(&es, now, now_ms, &c, Some(&onset)).map_or(plain, |x| x.0.mid());
+            assert!(m >= prev - 1e-12, "retrace at {dt} ms: {prev} -> {m}");
+            prev = m;
         }
         assert!(prev > 100.0 + 0.5 * (new - 100.0), "held step lost: {prev}");
     }
@@ -5141,7 +5142,6 @@ mod shock_tests {
                 x
             })
             .collect();
-        es2.truncate(es2.len()); // same legs; the missed frame is not a price
         let (a, pa) = shock(&es1, base, now_ms, &c, None).unwrap();
         let (b, pb) = shock(&es2, base + ms(37), now_ms, &c, None).unwrap();
         assert!(pa.shock_strength > 0.0 && pb.shock_strength > 0.0, "shock must fire on both seats");

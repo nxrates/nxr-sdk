@@ -1570,7 +1570,6 @@ fn shock_state(
     }
     let tau_of = |e: &ProviderEntry| now.duration_since(e.last_update).as_f64();
     let mv_c = live.iter().map(|&i| entries[i].base_weight * entries[i].move_w).sum::<f64>() / bw;
-    let x: Vec<f64> = live.iter().map(|&i| entries[i].move_w - mv_c).collect();
     let fresh: Vec<usize> = live
         .iter()
         .copied()

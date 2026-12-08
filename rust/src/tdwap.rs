@@ -1618,7 +1618,7 @@ fn shock_state(
         .filter(|&i| {
             entries[i].exchange != 0
                 && (dir * (entries[i].move_w - mv_c) >= thr
-                    || (dir * lvl(i) >= 0.5 * thr && dir * entries[i].move_dir > 0.0))
+                    || (dir * lvl(i) > 0.0 && dir * entries[i].move_dir > 0.0))
         })
         .collect();
     if leaders.is_empty() {
@@ -1664,9 +1664,11 @@ fn shock_state(
     };
     let leader_level = wmean(&leaders)?;
     let lagger_level = wmean(&laggers);
+    // 1 while the gap clears `thr/2`, then a linear continuous release to 0 as the laggers
+    // reach the leaders (so the mark returns to the composite without a step).
     let keep = lagger_level.map_or(0.0, |l| {
         if l > 0.0 {
-            ((dir * (leader_level / l).ln() - thr / 2.0) / (thr / 2.0)).clamp(0.0, 1.0)
+            (dir * (leader_level / l).ln() / (thr / 2.0)).clamp(0.0, 1.0)
         } else {
             0.0
         }
@@ -1676,7 +1678,8 @@ fn shock_state(
     let mut groups: Vec<(u32, f64, f64)> = Vec::new();
     for (k, &i) in leaders.iter().enumerate() {
         let e = entries[i];
-        let presence = fade_k(k).max(keep);
+        // While the level hold is alive the group vote is full; it dies with `keep`.
+        let presence = if keep > 0.0 { 1.0 } else { fade_k(k) };
         match groups.iter_mut().find(|g| g.0 == e.exchange) {
             Some(g) => {
                 g.1 += e.base_weight;

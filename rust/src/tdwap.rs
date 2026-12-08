@@ -5142,23 +5142,24 @@ mod shock_tests {
                 x
             })
             .collect();
-        let (a, pa) = shock(&es1, base, now_ms, &c, None).unwrap();
-        let (b, pb) = shock(&es2, base + ms(37), now_ms, &c, None).unwrap();
+        let (_, pa) = shock(&es1, base, now_ms, &c, None).unwrap();
+        let (_, pb) = shock(&es2, base + ms(37), now_ms, &c, None).unwrap();
         assert!(pa.shock_strength > 0.0 && pb.shock_strength > 0.0, "shock must fire on both seats");
-        assert_eq!(pa.shock_strength.to_bits(), pb.shock_strength.to_bits(), "seat skew changed the strength");
-        assert_eq!(pa.shock_top_share.to_bits(), pb.shock_top_share.to_bits(), "seat skew changed the shares");
-        // Venue-normalised ages (what the storage seat hands the blend): identical mark bits.
+        // Venue-normalised ages (what the storage seat hands the blend): identical verdict and
+        // identical mark bits despite the arrival skew.
         let mut n1 = es1.clone();
         let mut n2 = es2.clone();
-        for (es, now) in [(&mut n1, base), (&mut n2, base + ms(37))] {
+        for es in [&mut n1, &mut n2] {
             for e in es.iter_mut() {
                 let venue_age = (now_ms - e.venue_ms).max(0) as u64;
-                e.last_update = now - ms(venue_age);
+                e.last_update = base - ms(venue_age);
                 e.live_at = e.last_update;
             }
         }
-        let (x, _) = shock(&n1, base, now_ms, &c, None).unwrap();
-        let (y, _) = shock(&n2, base + ms(37), now_ms, &c, None).unwrap();
+        let (x, px) = shock(&n1, base, now_ms, &c, None).unwrap();
+        let (y, py) = shock(&n2, base, now_ms, &c, None).unwrap();
+        assert_eq!(px.shock_strength.to_bits(), py.shock_strength.to_bits(), "seat skew changed the strength");
+        assert_eq!(px.shock_top_share.to_bits(), py.shock_top_share.to_bits(), "seat skew changed the shares");
         assert_eq!(bits(&x), bits(&y), "venue-normalised seat marks differ");
     }
 

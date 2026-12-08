@@ -5154,6 +5154,7 @@ mod shock_tests {
                 let venue_age = (now_ms - e.venue_ms).max(0) as u64;
                 e.last_update = base - ms(venue_age);
                 e.live_at = e.last_update;
+                e.last_gap_secs = 0.0;
             }
         }
         let (x, px) = shock(&n1, base, now_ms, &c, None).unwrap();

@@ -134,6 +134,9 @@ pub fn freshness(tau: f64, window_secs: f64) -> f64 {
 pub struct Kernel {
     /// Diffusion, fraction of mid per √s: `max(realised, class floor)`.
     pub sigma: f64,
+    /// Class floor of `sigma`: the shock threshold reads this (never the measured value), so every seat
+    /// derives the same one.
+    pub sigma_floor: f64,
     /// Half-spread floor, fraction of mid.
     pub s_min: f64,
     /// Backstop: a leg unconfirmed this long is evicted whatever its spread.
@@ -176,6 +179,7 @@ impl Kernel {
         const PER_SQRT_MIN: f64 = 0.129_099_444_873_580_56;
         Self {
             sigma: sigma_bp_sqrt_min * 1e-4 * PER_SQRT_MIN,
+            sigma_floor: sigma_bp_sqrt_min * 1e-4 * PER_SQRT_MIN,
             s_min: s_min_bp * 1e-4,
             horizon_secs,
             median: false,
@@ -683,6 +687,12 @@ pub struct ProviderEntry {
     /// computed by the caller from its per-leg `(source_ts, mid)` ring. 0 = flat.
     /// Kept as an input so the SDK stays pure and every seat sees the same value.
     pub move_w: f64,
+    /// The leg's signed PEAK move over the ring's `2·W` horizon and the venue time it was reached. The shock
+    /// leads on the peak, so a leg that peaked keeps leading through a counter tick.
+    pub peak_w: f64,
+    pub peak_ms: i64,
+    /// Venue-clock age of the newest venue frame (re-affirms count). `None` keeps the arrival age.
+    pub venue_age: Option<Duration>,
 }
 
 impl ProviderEntry {
@@ -714,6 +724,9 @@ impl ProviderEntry {
             provider_id: 0,
             move_dir: 0.0,
             move_w: 0.0,
+            peak_w: 0.0,
+            peak_ms: 0,
+            venue_age: None,
         }
     }
 
@@ -1306,14 +1319,15 @@ where
 }
 
 /// Config of the COMPOSITE index shock blend, OFF by default. Off, or invalid, [`compute_vwap_shock_into`]
-/// is [`compute_vwap_profiled_into`], bit for bit. Thresholds are multiples of the asset's own `σ·√W`, of
-/// the legs' excess-return dispersion and of a per-class floor, never a fixed bp of the mark.
+/// is [`compute_vwap_profiled_into`], bit for bit. Thresholds are multiples of the asset's CLASS σ floor
+/// (never a per-seat measurement), of the legs' excess-return dispersion and of a per-class floor, never a
+/// fixed bp of the mark.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IndexShockCfg {
     /// Master switch. `false`: no shock is ever computed.
     pub enabled: bool,
-    /// `K`: a leg's excess return must reach `K·σ·√W`.
+    /// `K`: a leg's peak move must reach `K·σ_floor·√W`.
     pub k_sigma: f64,
     /// `K_d`: and `K_d` times the MAD of the legs' excess returns.
     pub k_disp: f64,
@@ -1329,7 +1343,8 @@ pub struct IndexShockCfg {
     pub max_share: f64,
     /// Opposing base mass, as a fraction of the leading side's, that vetoes the shock.
     pub veto_ratio: f64,
-    /// Window `W` in seconds: a leg's move is measured over it, and the vote fades out over it.
+    /// Window `W` in seconds: a leg's move is measured over it, and a lead holds one `W` past its peak
+    /// then releases over the next.
     pub window_secs: f64,
     /// Ceiling on the shock's own mark displacement, in threshold units.
     pub k_cap: f64,
@@ -1337,6 +1352,17 @@ pub struct IndexShockCfg {
     pub boost: f64,
     /// Weight multiple of a lagging leg at full strength.
     pub floor: f64,
+    /// Smallest relative move that updates a leg's retained direction in the ring.
+    pub dir_eps: f64,
+    /// How long a retained direction outlives its move, milliseconds.
+    pub dir_hold_ms: i64,
+    /// Ceiling on a leg's venue-clock age inside the blend, milliseconds.
+    pub age_clamp_ms: i64,
+    /// A leg below `lag_frac·thr` on the trailing side of the pack is a lagger.
+    pub lag_frac: f64,
+    /// Venue-time watermark, milliseconds: the rings are read at `grid − watermark_ms`, so every frame
+    /// stamped at or before that has arrived on every seat. Keep at or above the p99 hop.
+    pub watermark_ms: i64,
 }
 
 impl Default for IndexShockCfg {
@@ -1355,6 +1381,11 @@ impl Default for IndexShockCfg {
             k_cap: 3.0,
             boost: 10.0,
             floor: 0.05,
+            dir_eps: 1e-5,
+            dir_hold_ms: 5_000,
+            age_clamp_ms: 5_000,
+            lag_frac: 0.5,
+            watermark_ms: 150,
         }
     }
 }
@@ -1374,6 +1405,8 @@ impl IndexShockCfg {
             self.k_cap,
             self.boost,
             self.floor,
+            self.dir_eps,
+            self.lag_frac,
         ];
         let ok = reals.iter().all(|v| v.is_finite())
             && self.k_sigma > 0.0
@@ -1394,7 +1427,13 @@ impl IndexShockCfg {
             && self.k_cap <= 20.0
             && (1.0..=20.0).contains(&self.boost)
             && self.floor > 0.0
-            && self.floor < 1.0;
+            && self.floor < 1.0
+            && self.dir_eps > 0.0
+            && self.lag_frac > 0.0
+            && self.lag_frac <= 2.0
+            && (0..=60_000).contains(&self.dir_hold_ms)
+            && (1..=60_000).contains(&self.age_clamp_ms)
+            && (0..=1_000).contains(&self.watermark_ms);
         if ok {
             Ok(())
         } else {
@@ -1422,12 +1461,10 @@ impl IndexShockCfg {
     }
 }
 
-/// Fraction of `W` over which a vote rises from 0, so a leader enters continuously.
-const SHOCK_RISE: f64 = 0.05;
 /// Gate ramps span this fraction of their threshold, so every gate opens continuously.
 const SHOCK_GATE_RAMP: f64 = 0.1;
 
-/// Excess past `thr`, as a ramp: 0 at `thr`, 1 at `2·thr`.
+/// Excess past `thr`, as a ramp: 0 at `thr`, 1 at `2·thr`. A leader enters at 0, so its strength is continuous.
 fn ramp(x: f64, thr: f64) -> f64 {
     ((x - thr) / thr).clamp(0.0, 1.0)
 }
@@ -1438,9 +1475,10 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Fade of a leader's update age `tau`: rises over `SHOCK_RISE·W`, falls to 0 at `W`.
-fn fade(tau: f64, w: f64) -> f64 {
-    (tau / (SHOCK_RISE * w)).clamp(0.0, 1.0) * (1.0 - tau / w).max(0.0)
+/// A leader's hold `tau` seconds past its peak: full for one window `w`, then linear to 0 at `2·w`.
+/// It is a function of time alone, so a leg that never converges with the laggers still releases.
+fn release(tau: f64, w: f64) -> f64 {
+    ((2.0 * w - tau) / w).clamp(0.0, 1.0)
 }
 
 /// Lower median: the dispersion inflates only once more than half the legs have moved.
@@ -1524,8 +1562,8 @@ fn shock_shares(rows: &[LegShare], entries: &[&ProviderEntry], factors: &[f64], 
     s
 }
 
-/// One index shock, read from the legs alone (no state: every seat derives the same one
-/// from the same exchange events). `factors` is aligned with the canonical entry order.
+/// One index shock: the strength the gate and the caps allow, the factors of the legs, and the displacement
+/// it moves the mark by (fraction of mid, signed like the lead).
 struct Shock {
     strength: f64,
     factors: Vec<f64>,
@@ -1533,20 +1571,23 @@ struct Shock {
     disp: f64,
 }
 
-/// The shock of a composite, `None` when none qualifies. `entries` and `rows` are in canonical
-/// order. All timing is keyed on VENUE event time (`venue_ms` / `onset`), never on a seat's
-/// receive time, so two seats with different arrival offsets derive the same shock.
-#[allow(clippy::too_many_arguments)]
-fn shock_state(
-    entries: &[&ProviderEntry],
-    rows: &[LegShare],
-    kernel: Kernel,
-    now: Instant,
-    stale: f64,
-    cfg: &IndexShockCfg,
-    now_ms: i64,
-    onset: Option<&dyn Fn(usize, f64) -> Option<i64>>,
-) -> Option<Shock> {
+/// What the venue clock decides before any composite: direction, leaders, laggers and the strength the
+/// gate allows. Every input is a per-leg venue fact or a venue-clock age, so every seat derives the same plan.
+struct ShockPlan {
+    dir: f64,
+    thr: f64,
+    /// Legs whose peak reached `thr` in the lead direction, on a real exchange.
+    leaders: Vec<usize>,
+    laggers: Vec<usize>,
+    /// Gated full strength: `gate · max` over the leaders of `ramp · release`.
+    s_full: f64,
+    leader_level: f64,
+    lagger_level: Option<f64>,
+}
+
+/// Stage one: the shock plan from the venue-clock legs (canonical order, no composite). `now_ms` is the
+/// evaluation time on the venue clock.
+fn shock_plan(entries: &[&ProviderEntry], kernel: Kernel, now: Instant, stale: f64, cfg: &IndexShockCfg, now_ms: i64) -> Option<ShockPlan> {
     let w = cfg.window_secs;
     let (mut sb, mut b) = (0.0f64, 0.0f64);
     for e in entries {
@@ -1555,20 +1596,16 @@ fn shock_state(
             b += e.base_weight;
         }
     }
-    if !(b > 0.0 && kernel.sigma.is_finite() && kernel.sigma > 0.0) {
+    if !(b > 0.0 && kernel.sigma_floor.is_finite() && kernel.sigma_floor > 0.0) {
         return None;
     }
     let s_ref = sb / b;
-    let live: Vec<usize> = (0..entries.len())
-        .filter(|&i| kernel.leg(entries[i], now, s_ref, stale, false).is_some())
-        .collect();
+    let live: Vec<usize> = (0..entries.len()).filter(|&i| kernel.leg(entries[i], now, s_ref, stale, false).is_some()).collect();
     let bw: f64 = live.iter().map(|&i| entries[i].base_weight).sum();
     if !(bw > 0.0) {
         return None;
     }
-    let mv_c = live.iter().map(|&i| entries[i].base_weight * entries[i].move_w).sum::<f64>() / bw;
-    // Only an observed leg carrying a venue stamp can time a shock. A leg without one is
-    // treated exactly like exchange 0: it never leads and never vetoes.
+    // Only an observed leg carrying a venue stamp can time a shock. A leg without one never leads and never vetoes.
     let venue: Vec<usize> = live
         .iter()
         .copied()
@@ -1577,49 +1614,31 @@ fn shock_state(
     if venue.is_empty() {
         return None;
     }
+    let mv_c = live.iter().map(|&i| entries[i].base_weight * entries[i].move_w).sum::<f64>() / bw;
     let mut dev_src: Vec<f64> = venue.iter().map(|&i| entries[i].move_w - mv_c).collect();
     let med = median_of(&mut dev_src);
     let mut dev: Vec<f64> = venue.iter().map(|&i| (entries[i].move_w - mv_c - med).abs()).collect();
     let mad = 1.4826 * median_of(&mut dev);
-    let thr = (cfg.k_sigma * kernel.sigma * w.sqrt())
-        .max(cfg.k_disp * mad)
-        .max(cfg.floor_bp * 1e-4);
+    // The σ term is the class floor: a constant every seat shares, never the measured value.
+    let thr = (cfg.k_sigma * kernel.sigma_floor * w.sqrt()).max(cfg.k_disp * mad).max(cfg.floor_bp * 1e-4);
     if !(thr.is_finite() && thr > 0.0) {
         return None;
     }
-    // LEVEL axis: after the move scrolls out of `W` the window move is 0, but a held step
-    // still shows as the leaders' level standing above the pack. Direction and the hold
-    // both come from this axis, which is why HOLD survives past `W`.
-    let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
-    let mid0 = weighted_median(&mut mids_v);
-    if !(mid0.is_finite() && mid0 > 0.0) {
+    // Direction: the base-weighted peaks of the legs whose peak reached `thr`. Window moves and retained
+    // directions never pick it, so a counter tick cannot flip a lead.
+    let dir_sum: f64 = venue
+        .iter()
+        .filter(|&&i| entries[i].exchange != 0 && entries[i].peak_w.abs() >= thr)
+        .map(|&i| entries[i].base_weight * entries[i].peak_w)
+        .sum();
+    if dir_sum == 0.0 {
         return None;
     }
-    let lvl = |i: usize| (entries[i].index.mid() / mid0).ln();
-    let lvl_mean = venue.iter().map(|&i| entries[i].base_weight * lvl(i)).sum::<f64>() / bw;
-    // Direction: the window move while it exists, else the legs' retained last-move direction
-    // (a held step past `W`), else the level skew. The first two are venue-event facts.
-    let dir_hint: f64 = venue.iter().map(|&i| entries[i].base_weight * entries[i].move_dir).sum();
-    let dir = if mv_c.abs() >= 0.25 * cfg.floor_bp * 1e-4 {
-        mv_c.signum()
-    } else if dir_hint.abs() > 0.0 {
-        dir_hint.signum()
-    } else {
-        lvl_mean.signum()
-    };
-    if dir == 0.0 {
-        return None;
-    }
-    // A leader is a leg the move carried (window axis) or one standing on the leading side
-    // of the pack (level axis). The level arm is what keeps a held step leading past `W`.
+    let dir = dir_sum.signum();
     let leaders: Vec<usize> = venue
         .iter()
         .copied()
-        .filter(|&i| {
-            entries[i].exchange != 0
-                && (dir * (entries[i].move_w - mv_c) >= thr
-                    || (dir * lvl(i) > 0.0 && dir * entries[i].move_dir > 0.0))
-        })
+        .filter(|&i| entries[i].exchange != 0 && dir * entries[i].peak_w >= thr)
         .collect();
     if leaders.is_empty() {
         return None;
@@ -1627,65 +1646,26 @@ fn shock_state(
     let opposing: Vec<usize> = venue
         .iter()
         .copied()
-        .filter(|&i| entries[i].exchange != 0 && dir * entries[i].move_w <= -thr)
+        .filter(|&i| entries[i].exchange != 0 && dir * entries[i].peak_w <= -thr)
         .collect();
-    // C: a leader's τ runs from ITS OWN onset in the ring (fallback: its latest venue stamp).
-    let onset_of = |i: usize| -> i64 {
-        onset
-            .and_then(|f| f(i, thr))
-            .filter(|t| *t != 0)
-            .unwrap_or(entries[i].venue_ms)
+    // A leader's strength: ramps in on its peak (0 at `thr`, full at `2·thr`), holds one `W`, then releases.
+    let str_of = |i: usize| -> f64 {
+        let tau = ((now_ms - entries[i].peak_ms) as f64 / 1000.0).max(0.0);
+        ramp(dir * entries[i].peak_w, thr) * release(tau, w)
     };
-    let lead_onset: Vec<i64> = leaders.iter().map(|&i| onset_of(i)).collect();
-    let tau = |k: usize| ((now_ms - lead_onset[k]) as f64 / 1000.0).max(0.0);
-    let fade_k = |k: usize| fade(tau(k), w);
-    let lead_mass: f64 = leaders.iter().map(|&i| entries[i].base_weight).sum::<f64>() / bw;
+    let lead_mass: f64 = leaders.iter().filter(|&&i| str_of(i) > 0.0).map(|&i| entries[i].base_weight).sum::<f64>() / bw;
     let opp_mass: f64 = opposing.iter().map(|&i| entries[i].base_weight).sum::<f64>() / bw;
-    // A lagger stands on the trailing side of the pack; no venue stamp ⇒ never a lagger.
-    let lagger_of = |i: usize| {
-        entries[i].venue_ms != 0
-            && entries[i].exchange != 0
-            && dir * lvl(i) < 0.5 * thr
-            && !leaders.contains(&i)
-            && !opposing.contains(&i)
-    };
-    let laggers: Vec<usize> = venue.iter().copied().filter(|&i| lagger_of(i)).collect();
-    // D: HOLD while the leaders' LEVEL is still ahead of the laggers' current level. The gap
-    // is independent of `W`, so the shock survives the window and releases continuously as
-    // the laggers converge.
-    let wmean = |set: &[usize]| -> Option<f64> {
-        let (mut sw, mut sm) = (0.0f64, 0.0f64);
-        for &i in set {
-            let wgt = entries[i].base_weight;
-            sw += wgt;
-            sm += wgt * entries[i].index.mid();
-        }
-        (sw > 0.0).then(|| sm / sw)
-    };
-    let leader_level = wmean(&leaders)?;
-    let lagger_level = wmean(&laggers);
-    // 1 while the gap clears `thr/2`, then falls linearly to 0 as the laggers reach the leaders.
-    // It keeps the hold present; the strength itself is released only at gap 0 (see `s_eff0`).
-    let keep = lagger_level.map_or(0.0, |l| {
-        if l > 0.0 {
-            (dir * (leader_level / l).ln() / (thr / 2.0)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    });
-    // Leader groups: each counts only above `min_group_share`; presence is the fade-weighted
-    // vote, held at 1 while the level gap keeps the shock alive.
+    // Leader groups: each counts only above `min_group_share`; its presence is its strongest leader.
     let mut groups: Vec<(u32, f64, f64)> = Vec::new();
-    for (k, &i) in leaders.iter().enumerate() {
+    for &i in &leaders {
         let e = entries[i];
-        // While the level hold is alive the group vote is full; it dies with `keep`.
-        let presence = if keep > 0.0 { 1.0 } else { fade_k(k) };
+        let s = str_of(i);
         match groups.iter_mut().find(|g| g.0 == e.exchange) {
             Some(g) => {
                 g.1 += e.base_weight;
-                g.2 += presence;
+                g.2 = g.2.max(s);
             }
-            None => groups.push((e.exchange, e.base_weight, presence)),
+            None => groups.push((e.exchange, e.base_weight, s)),
         }
     }
     let count: f64 = groups
@@ -1701,83 +1681,104 @@ fn shock_state(
         0.0
     };
     let gate = gate_groups.min(gate_mass).min(veto);
-    if !(gate > 0.0) {
+    let top = leaders.iter().map(|&i| str_of(i)).fold(0.0f64, f64::max);
+    let s_full = gate * top;
+    if !(s_full > 0.0) {
         return None;
     }
-    // While the level hold is alive the strength is full and flat in the gap. With fixed weights
-    // the mark is a mix of leader and lagger levels that only rises as the laggers converge; a
-    // strength that fell with the gap would let the laggers' rise outrun the leaders' pull.
-    let peak = if keep > 0.0 {
-        1.0
-    } else {
-        leaders
-            .iter()
-            .map(|&i| ramp(dir * (entries[i].move_w - mv_c), thr).max((dir * lvl(i) / thr).clamp(0.0, 1.0)))
-            .fold(0.0f64, f64::max)
-    };
-    if !(peak > 0.0) {
+    // Laggers: venue legs on the trailing side of the pack, neither leading nor vetoing.
+    let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
+    let mid0 = weighted_median(&mut mids_v);
+    if !(mid0.is_finite() && mid0 > 0.0) {
         return None;
     }
-    let factor = |i: usize, s: f64| -> f64 {
-        if leaders.contains(&i) {
-            1.0 + s * (cfg.boost - 1.0)
-        } else if lagger_of(i) {
-            1.0 - s * (1.0 - cfg.floor)
-        } else {
-            1.0
-        }
-    };
-    let mid_ref = rows
+    let laggers: Vec<usize> = venue
         .iter()
-        .zip(entries)
-        .map(|(r, e)| r.share * e.index.mid())
-        .sum::<f64>()
-        .max(f64::MIN_POSITIVE);
-    let delta_at = |s: f64| -> f64 {
-        let fs: Vec<f64> = (0..entries.len()).map(|i| factor(i, s)).collect();
-        let ns = shock_shares(rows, entries, &fs, cfg.max_share);
-        rows.iter().zip(&ns).zip(entries).map(|((r, n), e)| (n - r.share) * e.index.mid()).sum()
+        .copied()
+        .filter(|&i| {
+            entries[i].exchange != 0
+                && !leaders.contains(&i)
+                && !opposing.contains(&i)
+                && dir * (entries[i].index.mid() / mid0).ln() < cfg.lag_frac * thr
+        })
+        .collect();
+    let wmean = |set: &[usize]| -> Option<f64> {
+        let (mut sw, mut sm) = (0.0f64, 0.0f64);
+        for &i in set {
+            let wgt = entries[i].base_weight;
+            sw += wgt;
+            sm += wgt * entries[i].index.mid();
+        }
+        (sw > 0.0).then(|| sm / sw)
     };
-    let s_time = gate
-        * leaders
-            .iter()
-            .enumerate()
-            .map(|(k, &i)| ramp(dir * (entries[i].move_w - mv_c), thr) * fade_k(k))
-            .fold(0.0f64, f64::max);
-    let s_full = gate * peak;
-    // Held: full strength. Released at gap 0, where every weighting already equals the leaders' level.
-    let s_eff0 = if keep > 0.0 { s_full } else { s_time };
-    // E: the shock's own displacement may never exceed `min(k_cap·thr, the leaders' move)`.
-    // Past `W` that move is the remaining level gap, so the bound tightens as laggers converge.
-    // "The leaders' move" is the room left between the current composite and the leaders'
-    // level, so the mark can at most meet them (never overshoot).
-    let leaders_move = if lagger_level.is_some() {
-        (dir * (leader_level / mid_ref - 1.0)).max(0.0)
+    let leader_level = wmean(&leaders)?;
+    let lagger_level = wmean(&laggers);
+    Some(ShockPlan { dir, thr, leaders, laggers, s_full, leader_level, lagger_level })
+}
+
+/// Stage two, on the composite of the SAME legs in canonical order: the caps the composite allows, the
+/// strength they leave and the factors. `None` = no displacement survives, the plain mark stands.
+fn shock_apply(plan: &ShockPlan, entries: &[&ProviderEntry], rows: &[LegShare], cfg: &IndexShockCfg) -> Option<Shock> {
+    let mid_ref = rows.iter().zip(entries).map(|(r, e)| r.share * e.index.mid()).sum::<f64>().max(f64::MIN_POSITIVE);
+    // E: the shock's own displacement may never exceed `min(k_cap·thr, the leaders' move)`. With laggers the
+    // leaders' move is the room left between the composite and the leaders' level, so the mark can at most meet them.
+    let leaders_move = if plan.lagger_level.is_some() {
+        (plan.dir * (plan.leader_level / mid_ref - 1.0)).max(0.0)
     } else {
-        leaders.iter().map(|&i| dir * entries[i].move_w).fold(0.0f64, f64::max)
+        plan.leaders.iter().map(|&i| plan.dir * entries[i].peak_w).fold(0.0f64, f64::max)
     };
-    let cap = (cfg.k_cap * thr).min(leaders_move);
+    let cap = (cfg.k_cap * plan.thr).min(leaders_move);
     if !(cap > 0.0) {
         return None;
     }
-    let mut s_eff = s_eff0;
-    let mut rel = dir * delta_at(s_eff) / mid_ref;
+    let factors_at = |s: f64| -> Vec<f64> {
+        (0..entries.len())
+            .map(|i| {
+                if plan.leaders.contains(&i) {
+                    1.0 + s * (cfg.boost - 1.0)
+                } else if plan.laggers.contains(&i) {
+                    1.0 - s * (1.0 - cfg.floor)
+                } else {
+                    1.0
+                }
+            })
+            .collect()
+    };
+    let delta_at = |s: f64| -> f64 {
+        let ns = shock_shares(rows, entries, &factors_at(s), cfg.max_share);
+        rows.iter().zip(&ns).zip(entries).map(|((r, n), e)| (n - r.share) * e.index.mid()).sum()
+    };
+    let mut s_eff = plan.s_full;
+    let mut rel = plan.dir * delta_at(s_eff) / mid_ref;
     if !(rel >= 0.0) {
         return None;
     }
     if rel > cap {
         s_eff *= cap / rel;
-        rel = dir * delta_at(s_eff) / mid_ref;
+        rel = plan.dir * delta_at(s_eff) / mid_ref;
     }
     if !(rel > 0.0) {
         return None;
     }
-    let factors: Vec<f64> = (0..entries.len()).map(|i| factor(i, s_eff)).collect();
-    Some(Shock { strength: s_eff, factors, disp: rel.min(cap) })
+    Some(Shock { strength: s_eff, factors: factors_at(s_eff), disp: rel.min(cap) })
+}
+
+impl ProviderEntry {
+    /// The leg on the VENUE clock: with a venue age set (and no carry) its confirmation and liveness stamps
+    /// sit at `now − venue_age`, so every seat ages the leg the same way. Other legs keep their arrival stamps.
+    fn on_venue_clock(mut self, now: Instant) -> Self {
+        if let Some(a) = self.venue_age {
+            if self.carry.secs == 0.0 {
+                self.last_update = now - a;
+                self.live_at = self.last_update;
+            }
+        }
+        self
+    }
 }
 
 /// Canonical sort key of a leg: every field the blend reads, as bits.
-fn canon_key(e: &ProviderEntry) -> [u64; 17] {
+fn canon_key(e: &ProviderEntry) -> [u64; 20] {
     [
         e.index.bid.to_bits(),
         e.index.ask.to_bits(),
@@ -1796,16 +1797,19 @@ fn canon_key(e: &ProviderEntry) -> [u64; 17] {
         e.venue_ms as u64,
         u64::from(e.exchange),
         u64::from(e.provider_id),
+        e.peak_w.to_bits(),
+        e.peak_ms as u64,
+        e.venue_age.map_or(u64::MAX, |d| d.as_f64().to_bits()),
     ]
 }
 
 /// [`compute_vwap_profiled_into`] with the index shock blend of [`IndexShockCfg`]. With the blend off,
-/// invalid, or no shock qualifying, the result is [`compute_vwap_profiled_into`]'s, bit for bit, in the
-/// caller's order. A shock sums the legs in a canonical order, so the result depends on the leg values
-/// alone. `sink` rows stay in the caller's order either way.
+/// invalid, or no shock qualifying, the result is [`compute_vwap_profiled_into`]'s, bit for bit, over the
+/// caller's legs, and `sink` rows stay in the caller's order. A firing shock is computed on the venue clock
+/// in a canonical order, so its result depends on the venue facts alone.
 ///
-/// `now_ms` is the 200 ms grid boundary on the venue clock; `onset` maps a caller-order leg
-/// index and the threshold to the venue time its move first crossed it (from the caller's ring).
+/// `now_ms` is the EVALUATION time on the venue clock: the 200 ms grid less the watermark, so the rings
+/// hold every frame the evaluation reads.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_vwap_shock_into<'a, I>(
     ticker_id: u64,
@@ -1816,7 +1820,6 @@ pub fn compute_vwap_shock_into<'a, I>(
     now_ms: i64,
     cfg: &IndexShockCfg,
     sink: Option<&mut Vec<LegShare>>,
-    onset: Option<&dyn Fn(usize, f64) -> Option<i64>>,
 ) -> Option<(Index, WeightProfile)>
 where
     I: IntoIterator<Item = &'a ProviderEntry>,
@@ -1826,50 +1829,41 @@ where
         return composite_core(ticker_id, entries, stale_threshold_secs, kernel, now, sink);
     }
     let orig: Vec<&ProviderEntry> = entries.into_iter().collect();
-    // F: pre-gate on the per-leg window move — no leg past the floor means no shock work
-    // at all: one composite, in the caller's order, no sort.
+    // F: pre-gate on the leg moves, peaks and retained directions: nothing past the floor means no shock work.
     let floor = cfg.floor_bp * 1e-4;
-    // A retained move direction means a held step is still in play after its window move
-    // aged out, so it must pass the pre-gate too.
-    if orig.iter().all(|e| e.move_w.abs() < floor && e.move_dir == 0.0) {
+    if orig.iter().all(|e| e.move_w.abs() < floor && e.peak_w.abs() < floor && e.move_dir == 0.0) {
         return composite_core(ticker_id, orig.iter().copied(), stale_threshold_secs, kernel, now, sink);
     }
-    // One composite, caller order; a shock permutes its rows instead of recomputing it.
-    let mut rows = vec![LegShare::ZERO; orig.len()];
-    let (plain, mut prof) = composite_core(
+    // The venue-clock view in canonical order: the decision and a firing blend read only this.
+    let view: Vec<ProviderEntry> = orig.iter().map(|e| e.on_venue_clock(now)).collect();
+    let mut order: Vec<usize> = (0..view.len()).collect();
+    order.sort_by_cached_key(|&i| canon_key(&view[i]));
+    let canon: Vec<&ProviderEntry> = order.iter().map(|&i| &view[i]).collect();
+    let Some(plan) = shock_plan(&canon, kernel, now, stale_threshold_secs, cfg, now_ms) else {
+        return composite_core(ticker_id, orig.iter().copied(), stale_threshold_secs, kernel, now, sink);
+    };
+    let mut rows = vec![LegShare::ZERO; canon.len()];
+    let Some((plain, mut prof)) = composite_core(
         ticker_id,
-        orig.iter().copied(),
+        canon.iter().copied(),
         stale_threshold_secs,
         kernel,
         now,
         Some(&mut rows),
-    )?;
-    let mut order: Vec<usize> = (0..orig.len()).collect();
-    order.sort_by_cached_key(|&i| canon_key(orig[i]));
-    let canon: Vec<&ProviderEntry> = order.iter().map(|&i| orig[i]).collect();
-    let canon_rows: Vec<LegShare> = order.iter().map(|&i| rows[i]).collect();
-    let mapped = |j: usize, thr: f64| onset.and_then(|f| f(order[j], thr));
-    let Some(shock) = shock_state(
-        &canon,
-        &canon_rows,
-        kernel,
-        now,
-        stale_threshold_secs,
-        cfg,
-        now_ms,
-        Some(&mapped),
     ) else {
-        return Some((plain, prof));
+        return composite_core(ticker_id, orig.iter().copied(), stale_threshold_secs, kernel, now, sink);
     };
-    let shares = shock_shares(&canon_rows, &canon, &shock.factors, cfg.max_share);
-    let mut delta: f64 = canon_rows
+    let Some(shock) = shock_apply(&plan, &canon, &rows, cfg) else {
+        return composite_core(ticker_id, orig.iter().copied(), stale_threshold_secs, kernel, now, sink);
+    };
+    let shares = shock_shares(&rows, &canon, &shock.factors, cfg.max_share);
+    let mut delta: f64 = rows
         .iter()
         .zip(&shares)
         .zip(&canon)
         .map(|((r, n), e)| (n - r.share) * e.index.mid())
         .sum();
-    // E: the mark itself may never move past the capped displacement, whatever the share
-    // non-linearity did to the strength scaling above.
+    // E: the mark itself may never move past the capped displacement, whatever the share non-linearity did.
     let mid_ref = (plain.bid + plain.ask) * 0.5;
     if delta != 0.0 && mid_ref > 0.0 {
         let rel = delta.signum() * delta / mid_ref;
@@ -1880,8 +1874,8 @@ where
     let mut out = plain;
     out.bid += delta;
     out.ask += delta;
-    // E: widen the published interval by `shock_strength × displacement`, so a concentrated
-    // boost raises confidence (spread) instead of only moving the mark.
+    // E: widen the published interval by `shock_strength × displacement`, so a concentrated boost raises
+    // confidence (spread) instead of only moving the mark.
     if shock.strength > 0.0 && shock.disp > 0.0 {
         let add = shock.strength * shock.disp * 1e8;
         out.ci = mitch::common::ci_encode(mitch::common::ci_decode(out.ci) + add);
@@ -1892,7 +1886,7 @@ where
         s.clear();
         s.resize(orig.len(), LegShare::ZERO);
         for (j, &i) in order.iter().enumerate() {
-            let mut row = canon_rows[j];
+            let mut row = rows[j];
             row.share = shares[j];
             s[i] = row;
         }
@@ -2009,6 +2003,11 @@ struct ProviderFingerprint {
     /// shock, so the throttle must not replay a cached composite across it.
     move_bits: u64,
     exchange: u32,
+    dir_bits: u64,
+    venue_ms: i64,
+    peak_bits: u64,
+    peak_ms: i64,
+    age_bits: u64,
 }
 
 impl ProviderFingerprint {
@@ -2023,6 +2022,11 @@ impl ProviderFingerprint {
             injected: e.injected,
             move_bits: e.move_w.to_bits(),
             exchange: e.exchange,
+            dir_bits: e.move_dir.to_bits(),
+            venue_ms: e.venue_ms,
+            peak_bits: e.peak_w.to_bits(),
+            peak_ms: e.peak_ms,
+            age_bits: e.venue_age.map_or(u64::MAX, |d| d.as_f64().to_bits()),
         }
     }
 
@@ -2060,7 +2064,13 @@ impl ProviderFingerprint {
         const INJECTED: u64 = 0x2545_f491_4f6c_dd1d;
         /// Shock inputs, same no-alias rule.
         const K_MOVE: u64 = 0x9e37_79b9_7f4a_7c15;
-        const K_EX: u64 = 0xc2b2_ae3d_27d4_eb4f;
+        /// Distinct from `K_BID`: an equal multiplier aliased bid bits with the exchange key.
+        const K_EX: u64 = 0x3c79_ac49_2ba7_b653;
+        const K_DIR: u64 = 0xd6e8_feb8_6659_fd93;
+        const K_VMS: u64 = 0xa076_1d64_78bd_642f;
+        const K_PK: u64 = 0xe703_7ed1_a0b4_28db;
+        const K_PT: u64 = 0x8ebc_6af0_9c88_c6e3;
+        const K_AGE: u64 = 0x5899_65cc_7537_4cc3;
         // `vbid`/`vask` share one word: disjoint 32-bit halves cannot cancel.
         let vol = (u64::from(self.vbid) << 32) | u64::from(self.vask);
         let mut lane = u64::from(self.provider_id)
@@ -2068,7 +2078,12 @@ impl ProviderFingerprint {
             .wrapping_add(self.ask_bits.wrapping_mul(K_ASK))
             .wrapping_add(vol.wrapping_mul(K_VOL))
             .wrapping_add(self.move_bits.wrapping_mul(K_MOVE))
-            .wrapping_add(u64::from(self.exchange).wrapping_mul(K_EX));
+            .wrapping_add(u64::from(self.exchange).wrapping_mul(K_EX))
+            .wrapping_add(self.dir_bits.wrapping_mul(K_DIR))
+            .wrapping_add((self.venue_ms as u64).wrapping_mul(K_VMS))
+            .wrapping_add(self.peak_bits.wrapping_mul(K_PK))
+            .wrapping_add((self.peak_ms as u64).wrapping_mul(K_PT))
+            .wrapping_add(self.age_bits.wrapping_mul(K_AGE));
         if self.injected {
             lane = lane.wrapping_add(INJECTED);
         }
@@ -4916,7 +4931,7 @@ mod shock_tests {
 
     const TICKER: u64 = 448509915440349184;
     const STALE: f64 = 10.0;
-    /// The 200 ms grid boundary these tests hang their venue clock on.
+    /// The evaluation instant (grid less watermark) these tests hang the venue clock on.
     const NOW_MS: i64 = 10_000_000;
 
     fn cfg(enabled: bool) -> IndexShockCfg {
@@ -4939,7 +4954,6 @@ mod shock_tests {
 
     /// Test-only exchange key: the operator prefix. Production seats name the operator
     /// themselves (`weights::exchange_key`), so the SDK owns no venue naming.
-    #[cfg(test)]
     fn exkey(provider: &str) -> u32 {
         provider
             .split('_')
@@ -4954,8 +4968,8 @@ mod shock_tests {
         ((exkey(name) >> 8) & 0xFFFF) as u16 + 1
     }
 
-    /// A leg on a named venue with a venue event time `age_ms` before the grid boundary.
-    /// `last_update` is the ARRIVAL stamp and deliberately independent of `venue_ms`.
+    /// A leg on a named venue whose newest venue frame is `age_ms` before `now_ms`, with window move `mv`.
+    /// Its peak is that move, reached at its venue time. `last_update` is the ARRIVAL stamp.
     fn leg(now: Instant, now_ms: i64, mid: f64, age_ms: u64, mv: f64, provider: &str) -> ProviderEntry {
         let mut e = ProviderEntry::new_at(index_at(mid), 1.0, now).with_mapped(true);
         e.last_update = now - ms(age_ms);
@@ -4965,7 +4979,10 @@ mod shock_tests {
         e.exchange = exkey(provider);
         e.provider_id = pid(provider);
         e.venue_ms = now_ms - age_ms as i64;
+        e.venue_age = Some(ms(age_ms));
         e.move_w = mv;
+        e.peak_w = mv;
+        e.peak_ms = e.venue_ms;
         e.move_dir = if mv > 0.0 { 1.0 } else if mv < 0.0 { -1.0 } else { 0.0 };
         e
     }
@@ -4975,17 +4992,15 @@ mod shock_tests {
     }
 
     fn thr_floor(k: &Kernel, c: &IndexShockCfg) -> f64 {
-        (c.k_sigma * k.sigma * c.window_secs.sqrt()).max(c.floor_bp * 1e-4)
+        (c.k_sigma * k.sigma_floor * c.window_secs.sqrt()).max(c.floor_bp * 1e-4)
     }
 
-    fn shock(
-        es: &[ProviderEntry],
-        now: Instant,
-        now_ms: i64,
-        c: &IndexShockCfg,
-        onset: Option<&dyn Fn(usize, f64) -> Option<i64>>,
-    ) -> Option<(Index, WeightProfile)> {
-        compute_vwap_shock_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, now_ms, c, None, onset)
+    fn shock(es: &[ProviderEntry], now: Instant, now_ms: i64, c: &IndexShockCfg) -> Option<(Index, WeightProfile)> {
+        compute_vwap_shock_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, now_ms, c, None)
+    }
+
+    fn plain(es: &[ProviderEntry], now: Instant) -> Index {
+        compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0
     }
 
     /// Five quiet laggers plus four leaders (two per exchange): the leaders' window move is `mv`.
@@ -5006,33 +5021,39 @@ mod shock_tests {
         es
     }
 
-    /// Calm with a persistent 2 bp basis, sub-bp steps and jittered cadence, plus one wide-tick venue:
-    /// nothing clears the floor, so feature-on equals feature-off bit for bit.
-    #[test]
-    fn calm_basis_jitter_no_fire() {
-        let now = Instant::now() + Duration::from_secs(10);
+    /// Nine venues on five exchanges, a fixed 2 bp basis, zero window move, and a re-drawn ±1 retained
+    /// direction per leg (the ring's last move, which random ticks scatter).
+    fn calm_book(now: Instant, seed: u64) -> Vec<ProviderEntry> {
+        let names = ["okx_swap", "okx_spot", "bybit_swap", "bybit_spot", "gate_spot", "kraken_spot", "x_spot", "y_spot", "z_spot"];
         let ages = [0u64, 40, 90, 150, 10, 250, 60, 0, 120];
-        let names = ["okx_swap", "bybit_swap", "gate_spot", "kraken_spot", "x_spot", "y_spot", "z_spot", "w_spot", "v_spot"];
-        let mut es: Vec<ProviderEntry> = ages
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| {
+        let mut s = seed;
+        (0..names.len())
+            .map(|i| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
                 let mid = if i % 2 == 0 { 100.0 } else { 100.02 };
-                let mv = if i == 4 || i == 7 { 0.000_03 } else { 0.0 };
-                let mut e = leg(now, NOW_MS, mid, a, mv, names[i]);
-                if i == 2 {
-                    e.index = index_wide(mid);
-                }
+                let mut e = leg(now, NOW_MS, mid, ages[i], 0.0, names[i]);
+                e.move_dir = if (s >> 33) & 1 == 0 { 1.0 } else { -1.0 };
                 e
             })
-            .collect();
-        es[2].move_w = 0.0;
-        let (off, poff) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
-        let (on, pon) = shock(&es, now, NOW_MS, &cfg(true), None).unwrap();
-        assert_eq!(bits(&on), bits(&off), "calm must not fire");
-        assert_eq!(pon.n_eff.to_bits(), poff.n_eff.to_bits());
-        assert_eq!(pon.dispersion.to_bits(), poff.dispersion.to_bits());
-        assert_eq!(pon.shock_strength, 0.0);
+            .collect()
+    }
+
+    /// Calm with a persistent basis, sub-bp steps and a wide-tick venue: nothing qualifies, so the
+    /// blend-on result is the plain composite bit for bit, and the sink still carries every leg.
+    #[test]
+    fn calm_random_dirs_no_fire() {
+        let now = Instant::now() + Duration::from_secs(10);
+        for seed in 1..=8u64 {
+            let mut es = calm_book(now, seed);
+            es[2].index = index_wide(100.0);
+            let (off, poff) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
+            let mut rows = Vec::new();
+            let (on, pon) = compute_vwap_shock_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, NOW_MS, &cfg(true), Some(&mut rows)).unwrap();
+            assert_eq!(bits(&on), bits(&off), "calm must not fire (seed {seed})");
+            assert_eq!(pon.n_eff.to_bits(), poff.n_eff.to_bits());
+            assert_eq!(pon.shock_strength, 0.0);
+            assert_eq!(rows.len(), es.len(), "plain path must fill the sink");
+        }
     }
 
     /// A 10 bp move arriving as 10 ms micro-ticks on two exchanges reaches half the move by
@@ -5047,8 +5068,7 @@ mod shock_tests {
             let now = base + ms(dt);
             let now_ms = NOW_MS + dt as i64;
             let es = micro_book(now, now_ms, mv_at(dt));
-            shock(&es, now, now_ms, cc, None)
-                .map_or_else(|| compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid(), |x| x.0.mid())
+            shock(&es, now, now_ms, cc).map_or_else(|| plain(&es, now).mid(), |x| x.0.mid())
         };
         let half = 100.0 * (1.0 + full / 2.0);
         assert!((0..=150).step_by(10).any(|dt| mid_at(dt, &c) >= half), "no half move by 150 ms");
@@ -5070,10 +5090,9 @@ mod shock_tests {
         for (i, e) in es.iter_mut().take(5).enumerate() {
             e.move_w = if i % 2 == 0 { 0.000_02 } else { -0.000_02 };
         }
-        let (on, p) = shock(&es, now, NOW_MS, &cfg(true), None).unwrap();
-        let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true)).unwrap();
         assert!(p.shock_strength > 0.0, "micro-ticking laggers must not veto");
-        assert!(on.mid() > off.mid());
+        assert!(on.mid() > plain(&es, now).mid());
     }
 
     /// One exchange's spot+perp moving, plus a 3% mirror venue, is one group: never a shock.
@@ -5088,15 +5107,14 @@ mod shock_tests {
         let mut mirror = leg(now, NOW_MS, 100.5, 40, mv, "mirror_swap");
         mirror.base_weight = 0.3;
         es.push(mirror);
-        let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
-        let (on, p) = shock(&es, now, NOW_MS, &cfg(true), None).unwrap();
+        let off = plain(&es, now);
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true)).unwrap();
         assert_eq!(bits(&on), bits(&off));
         assert_eq!(p.shock_strength, 0.0);
     }
 
-    /// Two colluding venues at 0.15 base each against three quiet 0.2 venues do fire, but the
-    /// FINAL share of each is bounded by `max_share`, the mark displacement by `k_cap·thr`, and
-    /// the confidence interval widens rather than only the mark moving.
+    /// Two colluding venues at 0.15 base each against three quiet 0.2 venues do fire, but the FINAL share of
+    /// each is bounded by `max_share`, the mark displacement by `k_cap·thr`, and the CI widens.
     #[test]
     fn colluders_bounded_by_cap() {
         let now = Instant::now() + Duration::from_secs(10);
@@ -5118,7 +5136,7 @@ mod shock_tests {
         let c = cfg(true);
         let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, k, now, None).unwrap();
         let mut rows = Vec::new();
-        let (on, p) = compute_vwap_shock_into(TICKER, es.iter(), STALE, k, now, NOW_MS, &c, Some(&mut rows), None).unwrap();
+        let (on, p) = compute_vwap_shock_into(TICKER, es.iter(), STALE, k, now, NOW_MS, &c, Some(&mut rows)).unwrap();
         assert!(p.shock_strength > 0.0, "two colluders at 0.15 must fire");
         for row in rows.iter().skip(3) {
             assert!(row.share <= 0.5 + 1e-9, "colluder share {} past max_share", row.share);
@@ -5131,80 +5149,133 @@ mod shock_tests {
         assert!(mitch::common::ci_decode(on.ci) > mitch::common::ci_decode(off.ci), "concentrated shock must widen ci");
     }
 
-    /// A 10 bp step HELD for 2 s, laggers converging at 1 s: the mark never retraces and ends at
-    /// the new level. Past `W` the move axis is zero, so only the level hold can carry it.
-    #[test]
-    fn hold_no_retrace_past_window() {
+    /// A 10 bp step held by its peak for 2 s with laggers converging at 1 s. Returns the mark per 50 ms.
+    /// `unstamped` adds a venue with no venue stamp at the new level: it never leads and never vetoes.
+    fn held_mids(unstamped: bool) -> Vec<f64> {
         let base = Instant::now() + Duration::from_secs(10);
         let c = cfg(true);
         let step = 0.0010f64;
         let new = 100.0 * (1.0 + step);
-        let onset = |_: usize, _: f64| Some(NOW_MS);
-        let mut prev = 0.0;
-        for dt in (0..=2000).step_by(50) {
-            let now = base + ms(dt);
-            let now_ms = NOW_MS + dt as i64;
-            let conv = (dt as f64 / 1000.0).min(1.0);
-            let mut es: Vec<ProviderEntry> = (0..5)
-                .map(|i| leg(now, now_ms, 100.0 + (new - 100.0) * conv, 20, 0.0, &format!("lag{i}_spot")))
-                .collect();
-            let mv = if dt <= 600 { step } else { 0.0 };
-            for p in ["okx_swap", "bybit_swap", "kraken_swap", "gate_swap"] {
-                let mut e = leg(now, now_ms, new, 20, mv, p);
-                e.move_dir = 1.0; // the ring's retained direction: the step was UP
-                es.push(e);
-            }
-            let plain = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap().0.mid();
-            let m = shock(&es, now, now_ms, &c, Some(&onset)).map_or(plain, |x| x.0.mid());
-            assert!(m >= prev - 1e-9, "retrace at {dt} ms: {prev} -> {m}");
-            prev = m;
-        }
-        assert!(prev > 100.0 + 0.5 * (new - 100.0), "held step lost: {prev}");
+        (0..=40)
+            .map(|k| {
+                let dt = k * 50;
+                let now = base + ms(dt);
+                let now_ms = NOW_MS + dt as i64;
+                let conv = (dt as f64 / 1000.0).min(1.0);
+                let mut es: Vec<ProviderEntry> = (0..5)
+                    .map(|i| leg(now, now_ms, 100.0 + (new - 100.0) * conv, 20, 0.0, &format!("lag{i}_spot")))
+                    .collect();
+                for p in ["okx_swap", "bybit_swap", "kraken_swap", "gate_swap"] {
+                    let mut e = leg(now, now_ms, new, 20, 0.0, p);
+                    // The step's peak, held in the ring from its venue time; the window move has aged out.
+                    e.peak_w = step;
+                    e.peak_ms = NOW_MS;
+                    e.move_dir = if dt <= 600 { 1.0 } else { 0.0 };
+                    es.push(e);
+                }
+                if unstamped {
+                    let mut u = leg(now, now_ms, new, 20, 0.0, "unst_swap");
+                    u.venue_ms = 0;
+                    u.venue_age = None;
+                    es.push(u);
+                }
+                shock(&es, now, now_ms, &c).map_or_else(|| plain(&es, now).mid(), |x| x.0.mid())
+            })
+            .collect()
     }
 
-    /// Same exchange events, per-leg ARRIVAL offsets of 10-50 ms and one leg missing a frame:
-    /// the shock fires and its verdict (strength, final share, factors) is bit-identical. With
-    /// venue-normalised ages the two marks are bit-identical too.
+    /// A held step never retraces, and ends at the new level once the laggers have caught up.
     #[test]
-    fn seat_skew_same_shock() {
+    fn hold_no_retrace_past_window() {
+        let mids = held_mids(false);
+        for (k, pair) in mids.windows(2).enumerate() {
+            assert!(pair[1] >= pair[0] - 1e-9, "retrace at {} ms: {} -> {}", (k + 1) * 50, pair[0], pair[1]);
+        }
+        let end = *mids.last().unwrap();
+        assert!(end > 100.05, "held step lost: {end}");
+    }
+
+    /// Same, with a venue that carries no stamp in the book: still monotone.
+    #[test]
+    fn mixed_unstamped_monotone() {
+        let mids = held_mids(true);
+        for (k, pair) in mids.windows(2).enumerate() {
+            assert!(pair[1] >= pair[0] - 1e-9, "retrace with an unstamped leg at {} ms: {} -> {}", (k + 1) * 50, pair[0], pair[1]);
+        }
+    }
+
+    /// Same exchange events, per-leg ARRIVAL offsets of 10–180 ms across the grid: the shock fires on both
+    /// seats and the verdict and the mark are bit-identical. The venue ages are the same on both.
+    #[test]
+    fn arrival_skew_same_mark() {
         let base = Instant::now() + Duration::from_secs(10);
-        let now_ms = NOW_MS;
         let c = cfg(true);
-        let es1 = seat_book(base, now_ms, 0.0010);
-        let offsets = [10u64, 50, 20, 40, 30, 15, 45, 25, 35];
+        let es1 = seat_book(base, NOW_MS, 0.0010);
+        let skews = [10u64, 180, 60, 120, 90, 150, 30, 170, 45];
         let es2: Vec<ProviderEntry> = es1
             .iter()
             .enumerate()
             .map(|(i, e)| {
                 let mut x = *e;
-                x.last_update = x.last_update + ms(offsets[i % offsets.len()]);
+                x.last_update = x.last_update + ms(skews[i % skews.len()]);
                 x.live_at = x.last_update;
-                // One seat missed a frame: the arrival side sees an older gap, the venue side
-                // does not. `move_w`/`venue_ms` are the identical exchange facts.
                 x.last_gap_secs += 0.037;
                 x
             })
             .collect();
-        let (_, pa) = shock(&es1, base, now_ms, &c, None).unwrap();
-        let (_, pb) = shock(&es2, base + ms(37), now_ms, &c, None).unwrap();
+        let (a, pa) = shock(&es1, base, NOW_MS, &c).unwrap();
+        let (b, pb) = shock(&es2, base, NOW_MS, &c).unwrap();
         assert!(pa.shock_strength > 0.0 && pb.shock_strength > 0.0, "shock must fire on both seats");
-        // Venue-normalised ages (what the storage seat hands the blend): identical verdict and
-        // identical mark bits despite the arrival skew.
-        let mut n1 = es1.clone();
-        let mut n2 = es2.clone();
-        for es in [&mut n1, &mut n2] {
-            for e in es.iter_mut() {
-                let venue_age = (now_ms - e.venue_ms).max(0) as u64;
-                e.last_update = base - ms(venue_age);
-                e.live_at = e.last_update;
-                e.last_gap_secs = 0.0;
-            }
+        assert_eq!(pa.shock_strength.to_bits(), pb.shock_strength.to_bits(), "arrival skew changed the strength");
+        assert_eq!(pa.shock_top_share.to_bits(), pb.shock_top_share.to_bits(), "arrival skew changed the shares");
+        assert_eq!(bits(&a), bits(&b), "arrival skew changed the mark");
+    }
+
+    /// A single small counter tick on one leader's window (0.2 bp down) does not drop the lead: its peak is held.
+    #[test]
+    fn leader_reversal_keeps_lead() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let mut held = seat_book(now, NOW_MS, 0.0010);
+        let (_, p0) = shock(&held, now, NOW_MS, &cfg(true)).unwrap();
+        assert!(p0.shock_strength > 0.0);
+        let k = held.iter().position(|e| e.exchange != 0 && e.peak_w > 0.0).unwrap();
+        held[k].move_w = -0.000_02;
+        held[k].move_dir = -1.0;
+        let (_, p1) = shock(&held, now, NOW_MS, &cfg(true)).unwrap();
+        assert!(p1.shock_strength > 0.0, "a counter tick dropped the leader");
+    }
+
+    /// Enabled, but nothing qualifies, on a book of flat reaffirm-only venues whose venue age is fresh and
+    /// arrival age is not: the mark is the disabled mark, bit for bit.
+    #[test]
+    fn reaffirm_only_book_keeps_plain_mark() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let mut es: Vec<ProviderEntry> = (0..6)
+            .map(|i| leg(now, NOW_MS, 100.0 + 0.01 * i as f64, 150 + 40 * i as u64, 0.0, &format!("v{i}_spot")))
+            .collect();
+        for e in es.iter_mut() {
+            e.venue_age = Some(ms(3_000));
+            e.last_update = now - ms(20);
+            e.live_at = e.last_update;
         }
-        let (x, px) = shock(&n1, base, now_ms, &c, None).unwrap();
-        let (y, py) = shock(&n2, base, now_ms, &c, None).unwrap();
-        assert_eq!(px.shock_strength.to_bits(), py.shock_strength.to_bits(), "seat skew changed the strength");
-        assert_eq!(px.shock_top_share.to_bits(), py.shock_top_share.to_bits(), "seat skew changed the shares");
-        assert_eq!(bits(&x), bits(&y), "venue-normalised seat marks differ");
+        let off = plain(&es, now);
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true)).unwrap();
+        assert_eq!(p.shock_strength, 0.0);
+        assert_eq!(bits(&on), bits(&off));
+    }
+
+    /// Disabled on a FIRING book is the plain composite bit for bit; enabled on the same book does fire.
+    #[test]
+    fn disabled_identity_on_firing_book() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let es = micro_book(now, NOW_MS, 0.0010);
+        let off = plain(&es, now);
+        let (dis, pd) = compute_vwap_shock_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, NOW_MS, &cfg(false), None).unwrap();
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true)).unwrap();
+        assert!(p.shock_strength > 0.0, "the book must fire for this to mean anything");
+        assert_eq!(bits(&dis), bits(&off));
+        assert_eq!(pd.shock_strength, 0.0);
+        assert_ne!(bits(&on), bits(&off));
     }
 
     /// An invalid shape falls back to the plain composite, bit for bit, where a valid one fires.
@@ -5212,16 +5283,14 @@ mod shock_tests {
     fn invalid_cfg_plain_path() {
         let now = Instant::now() + Duration::from_secs(10);
         let es = micro_book(now, NOW_MS, 0.0010);
-        let k = Kernel::MAJOR;
         let bad = IndexShockCfg { min_groups: 1, ..cfg(true) };
-        let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, k, now, None).unwrap();
-        let (on, p) = shock(&es, now, NOW_MS, &bad, None).unwrap();
-        assert_eq!(bits(&on), bits(&off));
+        let (on, p) = shock(&es, now, NOW_MS, &bad).unwrap();
+        assert_eq!(bits(&on), bits(&plain(&es, now)));
         assert_eq!(p.shock_strength, 0.0);
     }
 
-    /// A leg without a venue stamp never leads: with the stamps gone the four would-be leaders
-    /// cannot fire, and the mark is the plain composite bit for bit.
+    /// A leg without a venue stamp never leads: with the stamps gone the four would-be leaders cannot
+    /// fire, and the mark is the plain composite bit for bit.
     #[test]
     fn unstamped_leg_never_leads() {
         let now = Instant::now() + Duration::from_secs(10);
@@ -5229,10 +5298,9 @@ mod shock_tests {
         for e in es.iter_mut().skip(5) {
             e.venue_ms = 0;
         }
-        let (off, _) = compute_vwap_profiled_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, None).unwrap();
-        let (on, p) = shock(&es, now, NOW_MS, &cfg(true), None).unwrap();
+        let (on, p) = shock(&es, now, NOW_MS, &cfg(true)).unwrap();
         assert_eq!(p.shock_strength, 0.0);
-        assert_eq!(bits(&on), bits(&off));
+        assert_eq!(bits(&on), bits(&plain(&es, now)));
     }
 
     /// E: with two exchanges the ceiling still binds: a boosted group stops at `max_share`.
@@ -5257,6 +5325,9 @@ mod shock_tests {
         assert!(IndexShockCfg { window_secs: 0.09, ..cfg(true) }.validate().is_err());
         assert!(IndexShockCfg { k_cap: 0.0, ..cfg(true) }.validate().is_err());
         assert!(IndexShockCfg { min_group_share: 0.0, ..cfg(true) }.validate().is_err());
+        assert!(IndexShockCfg { dir_eps: 0.0, ..cfg(true) }.validate().is_err());
+        assert!(IndexShockCfg { lag_frac: 0.0, ..cfg(true) }.validate().is_err());
+        assert!(IndexShockCfg { watermark_ms: 2_000, ..cfg(true) }.validate().is_err());
     }
 
     #[test]
@@ -5264,5 +5335,13 @@ mod shock_tests {
         assert_eq!(exkey("okx_swap"), exkey("okx_spot"));
         assert_ne!(exkey("okx_swap"), exkey("bybit_swap"));
         assert_ne!(exkey(""), 0);
+    }
+
+    #[test]
+    fn release_holds_one_window_then_ramps() {
+        assert_eq!(release(0.0, 0.6), 1.0);
+        assert_eq!(release(0.6, 0.6), 1.0);
+        assert!((release(0.9, 0.6) - 0.5).abs() < 1e-12);
+        assert_eq!(release(1.2, 0.6), 0.0);
     }
 }

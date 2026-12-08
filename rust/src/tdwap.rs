@@ -5333,6 +5333,38 @@ mod shock_tests {
         assert!((s[0] - 0.5).abs() < 1e-9 && (s[1] - 0.5).abs() < 1e-9, "{s:?}");
     }
 
+    /// Replay of a real step: two deep venues on two exchanges print +10.8 bp within 35 ms, five venues
+    /// print the same step 200–300 ms later. Sweeping the evaluation instant 0–100 ms past the second print,
+    /// the shocked mark reaches half the move, and the disabled path is the plain mark bit for bit throughout.
+    #[test]
+    fn replay_step_half_move_100ms() {
+        const MV: f64 = 0.001_08;
+        const T0: i64 = NOW_MS;
+        const T1: i64 = NOW_MS + 35;
+        let now = Instant::now() + Duration::from_secs(10);
+        let (on_cfg, off_cfg) = (cfg(true), cfg(false));
+        let mut t50 = None;
+        for d in 0..=100i64 {
+            let e = T1 + d;
+            let mut es: Vec<ProviderEntry> = (0..5)
+                .map(|i| leg(now, e, 100.0, (e - (T0 - 100)) as u64, 0.0, &format!("v{i}_spot")))
+                .collect();
+            es.push(leg(now, e, 100.0 * (1.0 + MV), (e - T0) as u64, MV, "okx_swap"));
+            es.push(leg(now, e, 100.0 * (1.0 + MV), (e - T1) as u64, MV, "bybit_swap"));
+            let base = plain(&es, now);
+            let (dis, pd) = compute_vwap_shock_into(TICKER, es.iter(), STALE, Kernel::MAJOR, now, e, &off_cfg, None).unwrap();
+            assert_eq!(bits(&dis), bits(&base), "disabled path moved at +{d} ms");
+            assert_eq!(pd.shock_strength, 0.0);
+            let (on, _) = shock(&es, now, e, &on_cfg).unwrap();
+            let frac = (on.mid() - base.mid()) / (100.0 * MV);
+            if t50.is_none() && frac >= 0.5 {
+                t50 = Some(d);
+            }
+        }
+        let t50 = t50.expect("shocked mark never reached half the move within 100 ms");
+        eprintln!("replay_step time_to_50pct_ms={t50}");
+    }
+
     #[test]
     fn index_shock_defaults() {
         assert!(!IndexShockCfg::default().enabled);

@@ -687,7 +687,7 @@ pub struct ProviderEntry {
     /// computed by the caller from its per-leg `(source_ts, mid)` ring. 0 = flat.
     /// Kept as an input so the SDK stays pure and every seat sees the same value.
     pub move_w: f64,
-    /// The leg's signed PEAK move over the ring's `2·W` horizon and the venue time it was reached. The shock
+    /// The leg's signed PEAK move over the ring's `3·W` horizon and the venue time it was reached. The shock
     /// leads on the peak, so a leg that peaked keeps leading through a counter tick.
     pub peak_w: f64,
     pub peak_ms: i64,
@@ -1360,6 +1360,8 @@ pub struct IndexShockCfg {
     pub age_clamp_ms: i64,
     /// A leg below `lag_frac·thr` on the trailing side of the pack is a lagger.
     pub lag_frac: f64,
+    /// The leader-lagger gap, in `gap_frac·thr`, over which a lead's hold ramps from full to released.
+    pub gap_frac: f64,
     /// Venue-time watermark, milliseconds: the rings are read at `grid − watermark_ms`, so every frame
     /// stamped at or before that has arrived on every seat. Keep at or above the p99 hop.
     pub watermark_ms: i64,
@@ -1385,6 +1387,7 @@ impl Default for IndexShockCfg {
             dir_hold_ms: 5_000,
             age_clamp_ms: 5_000,
             lag_frac: 0.5,
+            gap_frac: 0.5,
             watermark_ms: 150,
         }
     }
@@ -1407,6 +1410,7 @@ impl IndexShockCfg {
             self.floor,
             self.dir_eps,
             self.lag_frac,
+            self.gap_frac,
         ];
         let ok = reals.iter().all(|v| v.is_finite())
             && self.k_sigma > 0.0
@@ -1431,6 +1435,8 @@ impl IndexShockCfg {
             && self.dir_eps > 0.0
             && self.lag_frac > 0.0
             && self.lag_frac <= 2.0
+            && self.gap_frac > 0.0
+            && self.gap_frac <= 2.0
             && (0..=60_000).contains(&self.dir_hold_ms)
             && (1..=60_000).contains(&self.age_clamp_ms)
             && (0..=1_000).contains(&self.watermark_ms);
@@ -1475,10 +1481,11 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// A leader's hold `tau` seconds past its peak: full for one window `w`, then linear to 0 at `2·w`.
-/// It is a function of time alone, so a leg that never converges with the laggers still releases.
-fn release(tau: f64, w: f64) -> f64 {
-    ((2.0 * w - tau) / w).clamp(0.0, 1.0)
+/// A leader's hold `tau` seconds past its peak: full while the leader-lagger gap is open (`keep`), and
+/// otherwise full for two windows past the peak, then linear to 0 at `3·w`. A lagger still behind never
+/// lets the boost fall, and a leg that never converges still releases on time.
+fn hold(tau: f64, w: f64, keep: f64) -> f64 {
+    keep.max(((3.0 * w - tau) / w).clamp(0.0, 1.0))
 }
 
 /// Lower median: the dispersion inflates only once more than half the legs have moved.
@@ -1581,7 +1588,7 @@ struct ShockPlan {
     laggers: Vec<usize>,
     /// Gated full strength: `gate · max` over the leaders of `ramp · release`.
     s_full: f64,
-    /// Each leader's own gated strength, `gate · ramp · release`: a leader boosts by its own ramp and hold.
+    /// Each leader's own gated strength, `gate · ramp · hold`: a leader boosts by its own ramp and hold.
     lead_s: Vec<(usize, f64)>,
     leader_level: f64,
     lagger_level: Option<f64>,
@@ -1650,10 +1657,45 @@ fn shock_plan(entries: &[&ProviderEntry], kernel: Kernel, now: Instant, stale: f
         .copied()
         .filter(|&i| entries[i].exchange != 0 && dir * entries[i].peak_w <= -thr)
         .collect();
+    // Laggers: venue legs on the trailing side of the pack, neither leading nor vetoing.
+    let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
+    let mid0 = weighted_median(&mut mids_v);
+    if !(mid0.is_finite() && mid0 > 0.0) {
+        return None;
+    }
+    let laggers: Vec<usize> = venue
+        .iter()
+        .copied()
+        .filter(|&i| {
+            entries[i].exchange != 0
+                && !leaders.contains(&i)
+                && !opposing.contains(&i)
+                && dir * (entries[i].index.mid() / mid0).ln() < cfg.lag_frac * thr
+        })
+        .collect();
+    let wmean = |set: &[usize]| -> Option<f64> {
+        let (mut sw, mut sm) = (0.0f64, 0.0f64);
+        for &i in set {
+            let wgt = entries[i].base_weight;
+            sw += wgt;
+            sm += wgt * entries[i].index.mid();
+        }
+        (sw > 0.0).then(|| sm / sw)
+    };
+    let leader_level = wmean(&leaders)?;
+    let lagger_level = wmean(&laggers);
+    // The leader-lagger gap: the hold stays full while it is open, and ramps out as the laggers close it.
+    let keep = lagger_level.map_or(0.0, |l| {
+        if l > 0.0 {
+            (dir * (leader_level / l).ln() / (cfg.gap_frac * thr)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
     // A leader's strength: ramps in on its peak (0 at `thr`, full at `2·thr`), holds one `W`, then releases.
     let str_of = |i: usize| -> f64 {
         let tau = ((now_ms - entries[i].peak_ms) as f64 / 1000.0).max(0.0);
-        ramp(dir * entries[i].peak_w, thr) * release(tau, w)
+        ramp(dir * entries[i].peak_w, thr) * hold(tau, w, keep)
     };
     let lead_mass: f64 = leaders.iter().filter(|&&i| str_of(i) > 0.0).map(|&i| entries[i].base_weight).sum::<f64>() / bw;
     let opp_mass: f64 = opposing.iter().map(|&i| entries[i].base_weight).sum::<f64>() / bw;
@@ -1689,33 +1731,6 @@ fn shock_plan(entries: &[&ProviderEntry], kernel: Kernel, now: Instant, stale: f
         return None;
     }
     let lead_s: Vec<(usize, f64)> = leaders.iter().map(|&i| (i, gate * str_of(i))).collect();
-    // Laggers: venue legs on the trailing side of the pack, neither leading nor vetoing.
-    let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
-    let mid0 = weighted_median(&mut mids_v);
-    if !(mid0.is_finite() && mid0 > 0.0) {
-        return None;
-    }
-    let laggers: Vec<usize> = venue
-        .iter()
-        .copied()
-        .filter(|&i| {
-            entries[i].exchange != 0
-                && !leaders.contains(&i)
-                && !opposing.contains(&i)
-                && dir * (entries[i].index.mid() / mid0).ln() < cfg.lag_frac * thr
-        })
-        .collect();
-    let wmean = |set: &[usize]| -> Option<f64> {
-        let (mut sw, mut sm) = (0.0f64, 0.0f64);
-        for &i in set {
-            let wgt = entries[i].base_weight;
-            sw += wgt;
-            sm += wgt * entries[i].index.mid();
-        }
-        (sw > 0.0).then(|| sm / sw)
-    };
-    let leader_level = wmean(&leaders)?;
-    let lagger_level = wmean(&laggers);
     Some(ShockPlan { dir, thr, leaders, laggers, s_full, lead_s, leader_level, lagger_level })
 }
 
@@ -5252,7 +5267,7 @@ mod shock_tests {
     /// Enabled, but nothing qualifies, on a book of flat reaffirm-only venues whose venue age is fresh and
     /// arrival age is not: the mark is the disabled mark, bit for bit.
     #[test]
-    fn reaffirm_only_book_keeps_plain_mark() {
+    fn reaffirm_only_plain_mark() {
         let now = Instant::now() + Duration::from_secs(10);
         let mut es: Vec<ProviderEntry> = (0..6)
             .map(|i| leg(now, NOW_MS, 100.0 + 0.01 * i as f64, 150 + 40 * i as u64, 0.0, &format!("v{i}_spot")))
@@ -5270,7 +5285,7 @@ mod shock_tests {
 
     /// Disabled on a FIRING book is the plain composite bit for bit; enabled on the same book does fire.
     #[test]
-    fn disabled_identity_on_firing_book() {
+    fn disabled_identity_firing() {
         let now = Instant::now() + Duration::from_secs(10);
         let es = micro_book(now, NOW_MS, 0.0010);
         let off = plain(&es, now);
@@ -5342,10 +5357,11 @@ mod shock_tests {
     }
 
     #[test]
-    fn release_holds_one_window_then_ramps() {
-        assert_eq!(release(0.0, 0.6), 1.0);
-        assert_eq!(release(0.6, 0.6), 1.0);
-        assert!((release(0.9, 0.6) - 0.5).abs() < 1e-12);
-        assert_eq!(release(1.2, 0.6), 0.0);
+    fn hold_gap_then_ramp() {
+        assert_eq!(hold(0.0, 0.6, 0.0), 1.0);
+        assert_eq!(hold(1.2, 0.6, 0.0), 1.0);
+        assert!((hold(1.5, 0.6, 0.0) - 0.5).abs() < 1e-12);
+        assert_eq!(hold(1.8, 0.6, 0.0), 0.0);
+        assert_eq!(hold(2.5, 0.6, 1.0), 1.0, "an open gap holds");
     }
 }

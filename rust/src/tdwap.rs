@@ -1585,7 +1585,7 @@ fn shock_state(
         return None;
     }
     let candidate = |dir: f64| {
-        fresh.iter().copied().filter(|&i| entries[i].exchange != 0 && dir * (entries[i].move_w - mv_c) >= thr)
+        fresh.iter().copied().filter(move |&i| entries[i].exchange != 0 && dir * (entries[i].move_w - mv_c) >= thr)
     };
     let up: f64 = candidate(1.0).map(|i| entries[i].base_weight).sum();
     let dn: f64 = candidate(-1.0).map(|i| entries[i].base_weight).sum();
@@ -4964,7 +4964,7 @@ mod shock_tests {
     fn colluders_bounded_by_cap() {
         let now = Instant::now() + Duration::from_secs(10);
         let k = Kernel::MAJOR;
-        let step = 0.005;
+        let step = 0.005f64;
         let mv = (1.0 + step).ln();
         let mut es: Vec<ProviderEntry> = (0..3)
             .map(|i| {

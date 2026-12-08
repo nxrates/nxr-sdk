@@ -1356,7 +1356,7 @@ pub struct IndexShockCfg {
     pub dir_eps: f64,
     /// How long a retained direction outlives its move, milliseconds.
     pub dir_hold_ms: i64,
-    /// Ceiling on a leg's venue-clock age inside the blend, milliseconds.
+    /// Ceiling on a leg's venue-clock age, milliseconds; applied where the venue stamp is read (storage).
     pub age_clamp_ms: i64,
     /// A leg below `lag_frac·thr` on the trailing side of the pack is a lagger.
     pub lag_frac: f64,
@@ -1581,6 +1581,8 @@ struct ShockPlan {
     laggers: Vec<usize>,
     /// Gated full strength: `gate · max` over the leaders of `ramp · release`.
     s_full: f64,
+    /// Each leader's own gated strength, `gate · ramp · release`: a leader boosts by its own ramp and hold.
+    lead_s: Vec<(usize, f64)>,
     leader_level: f64,
     lagger_level: Option<f64>,
 }
@@ -1686,6 +1688,7 @@ fn shock_plan(entries: &[&ProviderEntry], kernel: Kernel, now: Instant, stale: f
     if !(s_full > 0.0) {
         return None;
     }
+    let lead_s: Vec<(usize, f64)> = leaders.iter().map(|&i| (i, gate * str_of(i))).collect();
     // Laggers: venue legs on the trailing side of the pack, neither leading nor vetoing.
     let mut mids_v: Vec<(f64, f64)> = venue.iter().map(|&i| (entries[i].index.mid(), entries[i].base_weight)).collect();
     let mid0 = weighted_median(&mut mids_v);
@@ -1713,7 +1716,7 @@ fn shock_plan(entries: &[&ProviderEntry], kernel: Kernel, now: Instant, stale: f
     };
     let leader_level = wmean(&leaders)?;
     let lagger_level = wmean(&laggers);
-    Some(ShockPlan { dir, thr, leaders, laggers, s_full, leader_level, lagger_level })
+    Some(ShockPlan { dir, thr, leaders, laggers, s_full, lead_s, leader_level, lagger_level })
 }
 
 /// Stage two, on the composite of the SAME legs in canonical order: the caps the composite allows, the
@@ -1731,36 +1734,37 @@ fn shock_apply(plan: &ShockPlan, entries: &[&ProviderEntry], rows: &[LegShare], 
     if !(cap > 0.0) {
         return None;
     }
-    let factors_at = |s: f64| -> Vec<f64> {
+    // `k` scales every leader's own strength together; the cap shrinks `k`, never one leader alone.
+    let factors_at = |k: f64| -> Vec<f64> {
         (0..entries.len())
             .map(|i| {
-                if plan.leaders.contains(&i) {
-                    1.0 + s * (cfg.boost - 1.0)
+                if let Some(&(_, s)) = plan.lead_s.iter().find(|x| x.0 == i) {
+                    1.0 + k * s * (cfg.boost - 1.0)
                 } else if plan.laggers.contains(&i) {
-                    1.0 - s * (1.0 - cfg.floor)
+                    1.0 - k * plan.s_full * (1.0 - cfg.floor)
                 } else {
                     1.0
                 }
             })
             .collect()
     };
-    let delta_at = |s: f64| -> f64 {
-        let ns = shock_shares(rows, entries, &factors_at(s), cfg.max_share);
+    let delta_at = |k: f64| -> f64 {
+        let ns = shock_shares(rows, entries, &factors_at(k), cfg.max_share);
         rows.iter().zip(&ns).zip(entries).map(|((r, n), e)| (n - r.share) * e.index.mid()).sum()
     };
-    let mut s_eff = plan.s_full;
-    let mut rel = plan.dir * delta_at(s_eff) / mid_ref;
+    let mut k = 1.0f64;
+    let mut rel = plan.dir * delta_at(k) / mid_ref;
     if !(rel >= 0.0) {
         return None;
     }
     if rel > cap {
-        s_eff *= cap / rel;
-        rel = plan.dir * delta_at(s_eff) / mid_ref;
+        k *= cap / rel;
+        rel = plan.dir * delta_at(k) / mid_ref;
     }
     if !(rel > 0.0) {
         return None;
     }
-    Some(Shock { strength: s_eff, factors: factors_at(s_eff), disp: rel.min(cap) })
+    Some(Shock { strength: k * plan.s_full, factors: factors_at(k), disp: rel.min(cap) })
 }
 
 impl ProviderEntry {

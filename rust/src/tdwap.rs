@@ -4985,7 +4985,7 @@ mod shock_tests {
                 e
             })
             .collect();
-        for p in ["coll_a_swap", "coll_b_swap"] {
+        for p in ["colla_swap", "collb_swap"] {
             let mut e = leg(now, 100.0 * (1.0 + step), 40, mv, p);
             e.base_weight = 0.15;
             es.push(e);

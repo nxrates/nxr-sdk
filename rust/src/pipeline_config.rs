@@ -2518,8 +2518,9 @@ pub struct CexsYml {
     /// The one cap on a live leg's final share (`tdwap::Concentration`).
     #[serde(default)]
     pub concentration: crate::tdwap::Concentration,
-    /// Composite index-shock blend (`tdwap::IndexShockCfg`), OFF by default.
-    #[serde(default)]
+    /// Composite index-shock blend (`tdwap::IndexShockCfg`), OFF by default. A malformed block only
+    /// disables the blend (see [`index_shock_tolerant`]); it never fails the rest of the config.
+    #[serde(default, deserialize_with = "index_shock_tolerant")]
     pub index_shock: crate::tdwap::IndexShockCfg,
 }
 
@@ -4990,5 +4991,47 @@ mod cosign_jump_accept_tests {
         let bad_c: CosignJumpAcceptYml = serde_yml::from_str("enabled: true\ncap_bps: -1").unwrap();
         assert!(bad_c.validate().is_err(), "negative cap refused");
         assert!(serde_yml::from_str::<CosignJumpAcceptYml>("enabled: true\nbogus: 1").is_err(), "unknown key refused");
+    }
+}
+
+/// Parses `cexs.index_shock` tolerantly: a typo or a bad type logs and yields the disabled default, so one
+/// malformed block can never fail the whole pipeline config (a fail-safe off, never a widened mark).
+fn index_shock_tolerant<'de, D>(d: D) -> Result<crate::tdwap::IndexShockCfg, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: serde_yml::Value = serde::Deserialize::deserialize(d)?;
+    let parsed = serde_yml::to_string(&v)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_yml::from_str::<crate::tdwap::IndexShockCfg>(&s).map_err(|e| e.to_string()));
+    Ok(match parsed {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(%err, "cexs.index_shock unparsable: blend DISABLED (fail-safe)");
+            crate::tdwap::IndexShockCfg::default()
+        }
+    })
+}
+
+#[cfg(test)]
+mod index_shock_cfg_tests {
+    #[derive(serde::Deserialize)]
+    struct Wrap {
+        #[serde(default)]
+        rest: String,
+        #[serde(default, deserialize_with = "super::index_shock_tolerant")]
+        index_shock: crate::tdwap::IndexShockCfg,
+    }
+
+    /// A typo inside `index_shock` disables the blend and leaves the rest of the file parsed.
+    #[test]
+    fn malformed_index_shock_disables() {
+        let typo: Wrap = serde_yml::from_str("rest: kept\nindex_shock:\n  enabeld: true\n").unwrap();
+        assert_eq!(typo.rest, "kept");
+        assert!(!typo.index_shock.enabled);
+        let ok: Wrap = serde_yml::from_str("rest: kept\nindex_shock:\n  enabled: true\n").unwrap();
+        assert!(ok.index_shock.enabled);
+        let absent: Wrap = serde_yml::from_str("rest: kept\n").unwrap();
+        assert!(!absent.index_shock.enabled);
     }
 }

@@ -2898,6 +2898,9 @@ pub struct PerpAgreeYml {
     /// Per-venue deadband from the leg's own basis MAD, in MADs (funding/basis jumps are not moves).
     #[serde(default = "lead_deadband_mad_k")]
     pub lead_deadband_mad_k: f64,
+    /// Deadband shape: `soft` = `sign(c)·max(|c|−db,0)`; `garrote` = `c−db²/c` past `db`, else 0.
+    #[serde(default)]
+    pub lead_deadband_shape: String,
     /// Slope of the move-proportional part of the dispersion bound (dimensionless).
     #[serde(default = "lead_gap_k")]
     pub lead_gap_k: f64,
@@ -2948,6 +2951,7 @@ impl Default for PerpAgreeYml {
             lead_sigma_floor_bps: lead_sigma_floor_bps(),
             lead_deadband_sigmas: lead_deadband_sigmas(),
             lead_deadband_mad_k: lead_deadband_mad_k(),
+            lead_deadband_shape: String::from("soft"),
             lead_gap_k: lead_gap_k(),
             lead_k: BTreeMap::new(),
         }
@@ -3179,6 +3183,7 @@ impl PerpLegsYml {
         anyhow::ensure!(fin(g.lead_sigma_floor_bps) && g.lead_sigma_floor_bps > 0.0, "perp_legs.agree.lead_sigma_floor_bps must be > 0");
         anyhow::ensure!(fin(g.lead_deadband_sigmas) && g.lead_deadband_sigmas >= 0.0, "perp_legs.agree.lead_deadband_sigmas must be finite and >= 0");
         anyhow::ensure!(fin(g.lead_deadband_mad_k) && g.lead_deadband_mad_k >= 0.0, "perp_legs.agree.lead_deadband_mad_k must be finite and >= 0");
+        anyhow::ensure!(matches!(g.lead_deadband_shape.as_str(), "soft" | "garrote"), "perp_legs.agree.lead_deadband_shape must be soft|garrote");
         for (class, k) in &g.lead_k {
             for (name, v) in [("k_out", k.k_out), ("k_dev", k.k_dev), ("k_single", k.k_single), ("k_floor", k.k_floor)] {
                 anyhow::ensure!(fin(v) && v > 0.0, "perp_legs.agree.lead_k.{class}.{name} must be finite and > 0");

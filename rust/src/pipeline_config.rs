@@ -2899,7 +2899,7 @@ pub struct PerpAgreeYml {
     #[serde(default = "lead_deadband_mad_k")]
     pub lead_deadband_mad_k: f64,
     /// Deadband shape: `soft` = `sign(c)·max(|c|−db,0)`; `garrote` = `c−db²/c` past `db`, else 0.
-    #[serde(default)]
+    #[serde(default = "lead_deadband_shape_soft")]
     pub lead_deadband_shape: String,
     /// Slope of the move-proportional part of the dispersion bound (dimensionless).
     #[serde(default = "lead_gap_k")]
@@ -2976,6 +2976,7 @@ fn lead_sigma_ewma_s() -> u32 {
 fn lead_sigma_floor_bps() -> f64 {
     1.0
 }
+fn lead_deadband_shape_soft() -> String { String::from("soft") }
 fn lead_deadband_sigmas() -> f64 {
     0.1
 }

@@ -1044,7 +1044,7 @@ where
             .clone()
             .zip(&legs)
             .filter_map(|(o, l)| {
-                let (_, g, _, _) = l?;
+                let (_, g, _, _) = (*l)?;
                 (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())
             })
             .collect();
@@ -1053,7 +1053,7 @@ where
         }
         others.sort_by(f64::total_cmp);
         let med = others[others.len() / 2];
-        let age = now.duration_since(e.last_update).as_secs_f64();
+        let age = now.duration_since(e.last_update).as_f64();
         let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
         let dev = (mid - med).abs();
         dev <= bound

@@ -2507,6 +2507,41 @@ pub struct CexsYml {
     /// The one cap on a live leg's final share (`tdwap::Concentration`).
     #[serde(default)]
     pub concentration: crate::tdwap::Concentration,
+    /// Info score (spec 1215): per-seat blend in core, venues scope in the writer.
+    /// Absent (older ConfigMap) = blend 0, 7-venue scope on the writer side only.
+    #[serde(default)]
+    pub info: InfoYml,
+    /// Writer venue scope (CMC slugs, spec D9): only these carry weight in the survey.
+    /// Absent = the full `exchanges` set (today). Writer-only; core never reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights_venues: Vec<String>,
+}
+
+/// `cexs.info`: Hayashi-Yoshida lead/lag information score settings (spec D8).
+/// `blend` is per-seat via `NXR_INFO_BLEND` at deploy; the file carries scores
+/// only, so one survey cannot flip every seat at once.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct InfoYml {
+    /// Core consumer blend: 0 = volume weights (today), 1 = full `q^blend`.
+    #[serde(default)]
+    pub blend: f64,
+    /// Estimator map name (`odds` only; validated at weights boot).
+    #[serde(default = "info_map_default")]
+    pub map: String,
+    /// Producer block size, minutes.
+    #[serde(default = "info_block_default")]
+    pub block_min: u64,
+    /// Producer ring length, blocks (24 h).
+    #[serde(default = "info_ring_default")]
+    pub ring_blocks: u64,
+}
+fn info_map_default() -> String { "odds".to_string() }
+fn info_block_default() -> u64 { 20 }
+fn info_ring_default() -> u64 { 72 }
+impl Default for InfoYml {
+    fn default() -> Self {
+        Self { blend: 0.0, map: info_map_default(), block_min: info_block_default(), ring_blocks: info_ring_default() }
+    }
 }
 
 /// Flat-book re-affirm cadence (ms) the forwarders ran before the `cexs.reaffirm_ms` key existed:
@@ -2797,6 +2832,11 @@ pub struct PerpLegsYml {
     /// `max_share` / `family_max_share` caps. Absent = 1.
     #[serde(default)]
     pub lead: BTreeMap<String, f64>,
+    /// Computed perp lead factors per asset (`<ASSET>` -> venue -> f_v), injected by the
+    /// weights writer from the info score (spec section 4.4, R4). Empty = the fixed `lead` map.
+    /// Core never computes these: the writer publishes them beside `info_score`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_computed: BTreeMap<String, BTreeMap<String, f64>>,
     /// LEAD/LAG blend per asset (`enabled` only), keyed by UPPERCASE asset; an unlisted asset is 0
     /// (off). On (`lambda > 0`): that asset's perp legs leave the vector, the spot legs + the learned
     /// basis set the LEVEL, and the perp group's rebased deviation from that mark moves it by
@@ -3107,6 +3147,7 @@ impl Default for PerpLegsYml {
             venues: Vec::new(),
             base_factor: perp_base_factor(),
             lead: BTreeMap::new(),
+            lead_computed: BTreeMap::new(),
             lead_lag: BTreeMap::new(),
             agree: PerpAgreeYml::default(),
             max_share: perp_max_share(),
@@ -3121,6 +3162,10 @@ impl Default for PerpLegsYml {
             twap_decay_floor: perp_twap_decay_floor(),
         }
     }
+}
+
+fn asset_of(pair: &str) -> &str {
+    pair.split('/').next().unwrap_or(pair)
 }
 
 impl PerpLegsYml {
@@ -3151,6 +3196,13 @@ impl PerpLegsYml {
         for (v, f) in &self.lead {
             anyhow::ensure!(self.venues.contains(v), "perp_legs.lead.{v}: not a perp_legs venue");
             anyhow::ensure!(fin(*f) && (0.5..=1.5).contains(f), "perp_legs.lead.{v} {f} outside [0.5, 1.5]");
+        }
+        for (a, m) in &self.lead_computed {
+            anyhow::ensure!(!a.is_empty() && *a == a.to_ascii_uppercase(), "perp_legs.lead_computed.{a}: key must be an UPPERCASE asset");
+            for (v, f) in m {
+                anyhow::ensure!(self.venues.contains(v), "perp_legs.lead_computed.{a}.{v}: not a perp_legs venue");
+                anyhow::ensure!(fin(*f) && (0.5..=1.5).contains(f), "perp_legs.lead_computed.{a}.{v} {f} outside [0.5, 1.5]");
+            }
         }
         for (a, r) in &self.lead_lag {
             anyhow::ensure!(!a.is_empty() && *a == a.to_ascii_uppercase(), "perp_legs.lead_lag.{a}: key must be an UPPERCASE asset");
@@ -3215,6 +3267,16 @@ impl PerpLegsYml {
         self.lead.get(venue).copied().unwrap_or(1.0)
     }
 
+    /// Computed factor wins when the writer published one for this asset+venue (spec 4.4);
+    /// else the fixed `lead` map. Both perp legs must be significant for the computed value
+    /// to be used (writer side); core trusts the published number, clamped to [0.5, 1.5].
+    pub fn lead_factor_for(&self, venue: &str, asset: &str) -> f64 {
+        self.lead_computed
+            .get(&asset.to_ascii_uppercase())
+            .and_then(|m| m.get(venue))
+            .map_or_else(|| self.lead_factor(venue), |f| f.clamp(0.5, 1.5))
+    }
+
     /// Legs are derived (live or shadow).
     pub fn active(&self) -> bool {
         self.enabled || self.shadow
@@ -3240,7 +3302,7 @@ impl PerpLegsYml {
         ParityLegYml {
             pair: row.leg_symbol(),
             provider: Some(row.provider.clone()),
-            weight: self.base_factor * self.lead_factor(&row.provider),
+            weight: self.base_factor * self.lead_factor_for(&row.provider, asset_of(&row.pair)),
             share: None,
             max_dev_bps: Some(self.max_dev_bps),
             multiplier: Some(MultiplierYml {

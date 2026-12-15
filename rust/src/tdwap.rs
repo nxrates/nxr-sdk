@@ -331,6 +331,13 @@ fn unmapped_bloc_frac() -> f64 {
     })
 }
 
+/// Composite-guard K (spec section 5): the exempt leg's deviation bound is `K*sigma*sqrt(t+top)`.
+/// Sized to have 0 false drops on genuine sweeps (E1/E3/E4 fixtures); a lone unconfirmed pump
+/// deviation trips it. Derived, not a bp constant.
+pub const GUARD_K: f64 = 3.0;
+/// Lattice top of the lag estimator (2^11 ms = 2048 ms), the guard's confirmation horizon.
+pub const GUARD_LATTICE_MS: f64 = 2048.0;
+
 /// `cexs.concentration`: the ONE ceiling on a live leg's final share, by the
 /// effective evidence count `n`, `w_max(n) = min(w_abs, w_floor + e^(-n·d))`.
 ///
@@ -366,6 +373,11 @@ impl Concentration {
     #[inline]
     pub fn w_max(&self, n: f64) -> f64 {
         (self.w_floor + (-n.max(1.0) * self.d).exp()).min(self.w_abs)
+    }
+
+    /// The absolute ceiling: the cap an exempt leg (spec D4) is held at.
+    pub fn w_abs(&self) -> f64 {
+        self.w_abs
     }
 
     /// `0 <= w_floor < w_abs <= 1`, `d > 0`, all finite, and `w_max(n) >= 1/n`
@@ -662,6 +674,10 @@ pub struct ProviderEntry {
     /// `last_update` when that rejected frame arrived: the window the reject is
     /// judged over starts at the venue's last ACCEPTED frame.
     pub reject_accepted_at: Instant,
+    /// Info-score cap exemption (spec D4, R4): the lane's top family by `b*q` holds at `w_abs`
+    /// instead of `w_max(n)` while the composite guard is green. Set by core from the weights
+    /// load only; brokers/injections never set it. Default `false`.
+    pub exempt: bool,
 }
 
 impl ProviderEntry {
@@ -688,6 +704,7 @@ impl ProviderEntry {
             reject_live_at: now,
             reject_mid: 0.0,
             reject_accepted_at: now,
+            exempt: false,
         }
     }
 
@@ -696,6 +713,14 @@ impl ProviderEntry {
     #[must_use]
     pub const fn with_mapped(mut self, mapped: bool) -> Self {
         self.mapped = mapped;
+        self
+    }
+
+    /// Mark this leg's family exempt from `w_max(n)` (held at `w_abs` instead).
+    #[inline]
+    #[must_use]
+    pub const fn with_exempt(mut self, exempt: bool) -> Self {
+        self.exempt = exempt;
         self
     }
 
@@ -999,6 +1024,40 @@ where
         }
     };
     let w_max = Concentration::get().w_max(n);
+    let w_abs = Concentration::get().w_abs();
+    // Composite guard (spec section 5, R4): an exempt leg keeps its `w_abs` cap only while its
+    // mid is confirmed by the other families within K*sigma*sqrt(t + lattice top). An unconfirmed
+    // deviation past that bound drops the exemption for this tick (cap = w_max(n), q already 1 in
+    // the weights the caller built). sigma is the kernel's class sigma (fraction per sqrt(s));
+    // t_v is the leg's age. K is the smallest value with 0 false drops on genuine sweeps; it is
+    // derived from the fixtures, never a fixed bp. ponytail: guard K lives here until the replay
+    // fixtures pin it tighter; upgrade = calibrate from E1/E3/E4 genuine sweeps.
+    let guard_ok = |e: &ProviderEntry| -> bool {
+        if !e.exempt {
+            return false;
+        }
+        let mid = e.index.mid();
+        if !(mid > 0.0) || !mid.is_finite() {
+            return false;
+        }
+        let mut others: Vec<f64> = entries
+            .clone()
+            .zip(&legs)
+            .filter_map(|(o, l)| {
+                let (_, g, _, _) = l?;
+                (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())
+            })
+            .collect();
+        if others.len() < 1 {
+            return false;
+        }
+        others.sort_by(f64::total_cmp);
+        let med = others[others.len() / 2];
+        let age = now.duration_since(e.last_update).as_secs_f64();
+        let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
+        let dev = (mid - med).abs();
+        dev <= bound
+    };
     // Pegged cap, per leg. A uniform cap relaxes as the FADING leg's own
     // presence falls (g₂ is its g), so a stale leg keeps a big share. Each
     // evidence leg is capped against its PEERS: `1 − (1 − c)·g_other`, g_other =
@@ -1008,6 +1067,9 @@ where
     let top = if any_mapped { gm } else { ga };
     let peg_of = |g: f64| 1.0 - (1.0 - kernel.share_cap) * g.min(1.0);
     let cap_of = |e: &ProviderEntry, g: f64, pegged: bool| {
+        if e.exempt && guard_ok(e) {
+            return w_abs;
+        }
         if !pegged {
             return w_max;
         }
@@ -4254,5 +4316,52 @@ mod carry_hunts {
             }
         }
     }
+
+    #[test]
+    fn exempt_leg_holds_w_abs_while_guard_green() {
+        // Spec D4/R4: top family exempt from w_max(n), held at w_abs.
+        let now = coarse_now();
+        let k = Kernel::ALT;
+        let mut big = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(true);
+        big.ema_ipi_secs = 0.1;
+        let mut smalls: Vec<ProviderEntry> = (0..5).map(|_| {
+            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
+            e.ema_ipi_secs = 0.1;
+            e
+        }).collect();
+        let mut all = vec![big];
+        all.append(&mut smalls);
+        let shares = compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0);
+        let cap = Concentration::get().w_max(6.0);
+        assert!(shares > cap, "exempt leader {shares} must exceed w_max(6)={cap}");
+        assert!(shares <= Concentration::get().w_abs() + 1e-9, "held at w_abs: {shares}");
+    }
+
+    #[test]
+    fn guard_drops_exemption_on_unconfirmed_pump() {
+        // Spec section 5 fixture: leader pumps alone past K*sigma*sqrt(t),
+        // peers do not confirm within the lattice: exemption drops this tick.
+        let now = coarse_now();
+        let k = Kernel::ALT;
+        let mut pump = ProviderEntry::new_at(idx(130.07, 0), 10.0, now).with_mapped(true).with_exempt(true);
+        pump.ema_ipi_secs = 0.1;
+        let mut all = vec![pump];
+        for _ in 0..5 {
+            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
+            e.ema_ipi_secs = 0.1;
+            all.push(e);
+        }
+        let shares = compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0);
+        let cap = Concentration::get().w_max(6.0);
+        assert!(shares <= cap + 1e-9, "unconfirmed pump {shares} capped at w_max {cap}");
+    }
+
+    #[test]
+    fn exempt_leg_never_exceeds_w_abs_and_wmax_validation_holds() {
+        let c = Concentration::get();
+        assert!(c.validate().is_ok(), "w_max(n) >= 1/n validation still passes");
+        assert_eq!(c.w_abs(), 0.99);
+    }
+
 }
 

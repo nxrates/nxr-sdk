@@ -1032,7 +1032,8 @@ where
     // t_v is the leg's age. K is the smallest value with 0 false drops on genuine sweeps; it is
     // derived from the fixtures, never a fixed bp. ponytail: guard K lives here until the replay
     // fixtures pin it tighter; upgrade = calibrate from E1/E3/E4 genuine sweeps.
-    let guard_ok = |e: &ProviderEntry| -> bool {
+    let entries_ref = entries.clone();
+    let guard_ok = move |e: &ProviderEntry| -> bool {
         if !e.exempt {
             return false;
         }
@@ -1040,7 +1041,7 @@ where
         if !(mid > 0.0) || !mid.is_finite() {
             return false;
         }
-        let mut others: Vec<f64> = entries
+        let mut others: Vec<f64> = entries_ref
             .clone()
             .zip(&legs)
             .filter_map(|(o, l)| {

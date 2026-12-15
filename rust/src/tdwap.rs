@@ -1033,6 +1033,7 @@ where
     // derived from the fixtures, never a fixed bp. ponytail: guard K lives here until the replay
     // fixtures pin it tighter; upgrade = calibrate from E1/E3/E4 genuine sweeps.
     let entries_ref = entries.clone();
+    let legs_ref = legs.clone();
     let guard_ok = move |e: &ProviderEntry| -> bool {
         if !e.exempt {
             return false;
@@ -1043,7 +1044,7 @@ where
         }
         let mut others: Vec<f64> = entries_ref
             .clone()
-            .zip(&legs)
+            .zip(&legs_ref)
             .filter_map(|(o, l)| {
                 let (_, g, _, _) = (*l)?;
                 (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())

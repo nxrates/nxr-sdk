@@ -1032,33 +1032,33 @@ where
     // t_v is the leg's age. K is the smallest value with 0 false drops on genuine sweeps; it is
     // derived from the fixtures, never a fixed bp. ponytail: guard K lives here until the replay
     // fixtures pin it tighter; upgrade = calibrate from E1/E3/E4 genuine sweeps.
-    let entries_ref = entries.clone();
-    let legs_ref = legs.clone();
-    let guard_ok = move |e: &ProviderEntry| -> bool {
-        if !e.exempt {
-            return false;
-        }
-        let mid = e.index.mid();
-        if !(mid > 0.0) || !mid.is_finite() {
-            return false;
-        }
-        let mut others: Vec<f64> = entries_ref
-            .clone()
-            .zip(&legs_ref)
-            .filter_map(|(o, l)| {
-                let (_, g, _, _) = (*l)?;
-                (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())
-            })
-            .collect();
-        if others.len() < 1 {
-            return false;
-        }
-        others.sort_by(f64::total_cmp);
-        let med = others[others.len() / 2];
-        let age = now.duration_since(e.last_update).as_f64();
-        let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
-        let dev = (mid - med).abs();
-        dev <= bound
+    // Evaluated once per tick, only when a leg is exempt (R4 off = no exempt leg = no work).
+    let green: Vec<*const ProviderEntry> = if entries.clone().any(|e| e.exempt) {
+        let guard_ok = |e: &ProviderEntry| -> bool {
+            let mid = e.index.mid();
+            if !(mid > 0.0) || !mid.is_finite() {
+                return false;
+            }
+            let mut others: Vec<f64> = entries
+                .clone()
+                .zip(&legs)
+                .filter_map(|(o, l)| {
+                    let (_, g, _, _) = (*l)?;
+                    (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())
+                })
+                .collect();
+            if others.is_empty() {
+                return false;
+            }
+            others.sort_by(f64::total_cmp);
+            let med = others[others.len() / 2];
+            let age = now.duration_since(e.last_update).as_f64();
+            let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
+            (mid - med).abs() <= bound
+        };
+        entries.clone().filter(|e| e.exempt && guard_ok(e)).map(|e| e as *const ProviderEntry).collect()
+    } else {
+        Vec::new()
     };
     // Pegged cap, per leg. A uniform cap relaxes as the FADING leg's own
     // presence falls (g₂ is its g), so a stale leg keeps a big share. Each
@@ -1069,7 +1069,7 @@ where
     let top = if any_mapped { gm } else { ga };
     let peg_of = |g: f64| 1.0 - (1.0 - kernel.share_cap) * g.min(1.0);
     let cap_of = |e: &ProviderEntry, g: f64, pegged: bool| {
-        if e.exempt && guard_ok(e) {
+        if e.exempt && green.contains(&(e as *const ProviderEntry)) {
             return w_abs;
         }
         if !pegged {

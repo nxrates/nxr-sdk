@@ -4326,9 +4326,11 @@ mod carry_hunts {
         let k = Kernel::ALT;
         let mut big = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(true);
         big.ema_ipi_secs = 0.1;
+        big.joined = None;
         let mut smalls: Vec<ProviderEntry> = (0..5).map(|_| {
             let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
             e.ema_ipi_secs = 0.1;
+            e.joined = None;
             e
         }).collect();
         let mut all = vec![big];
@@ -4347,10 +4349,12 @@ mod carry_hunts {
         let k = Kernel::ALT;
         let mut pump = ProviderEntry::new_at(idx(130.07, 0), 10.0, now).with_mapped(true).with_exempt(true);
         pump.ema_ipi_secs = 0.1;
+        pump.joined = None;
         let mut all = vec![pump];
         for _ in 0..5 {
             let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
             e.ema_ipi_secs = 0.1;
+            e.joined = None;
             all.push(e);
         }
         let shares = compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0);

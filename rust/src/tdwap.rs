@@ -4347,7 +4347,9 @@ mod carry_hunts {
         // peers do not confirm within the lattice: exemption drops this tick.
         let now = coarse_now();
         let k = Kernel::ALT;
-        let mut pump = ProviderEntry::new_at(idx(130.07, 0), 10.0, now).with_mapped(true).with_exempt(true);
+        // Base weight 30 vs five median legs: raw share 30/35 = 0.857; the cap's
+        // clipped n_eff is (5+5)^2/(25+5) = 10/3, w_max(10/3) ~= 0.721.
+        let mut pump = ProviderEntry::new_at(idx(130.07, 0), 30.0, now).with_mapped(true).with_exempt(true);
         pump.ema_ipi_secs = 0.1;
         pump.joined = None;
         let mut all = vec![pump];
@@ -4358,8 +4360,9 @@ mod carry_hunts {
             all.push(e);
         }
         let shares = compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0);
-        let cap = Concentration::get().w_max(6.0);
+        let cap = Concentration::get().w_max(10.0 / 3.0);
         assert!(shares <= cap + 1e-9, "unconfirmed pump {shares} capped at w_max {cap}");
+        assert!(shares < 30.0 / 35.0 - 1e-6, "exemption dropped: {shares} below the uncapped raw share");
     }
 
     #[test]

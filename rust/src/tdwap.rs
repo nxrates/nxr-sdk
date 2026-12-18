@@ -1056,7 +1056,7 @@ where
             let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
             (mid - med).abs() <= bound
         };
-        entries.clone().filter(|e| e.exempt && guard_ok(e)).map(|e| e as *const ProviderEntry).collect()
+        entries.clone().filter(|e| e.exempt && guard_ok(*e)).map(|e| e as *const ProviderEntry).collect()
     } else {
         Vec::new()
     };

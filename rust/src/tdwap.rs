@@ -331,6 +331,21 @@ fn unmapped_bloc_frac() -> f64 {
     })
 }
 
+/// Weighted median of `(value, weight)` for the composite guard (lower median at an exact half); NaN if empty.
+fn guard_wmedian(mut v: Vec<(f64, f64)>) -> f64 {
+    v.retain(|(x, w)| x.is_finite() && *w > 0.0);
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = v.iter().map(|x| x.1).sum::<f64>() / 2.0;
+    let mut acc = 0.0;
+    for (x, w) in &v {
+        acc += w;
+        if acc >= half {
+            return *x;
+        }
+    }
+    f64::NAN
+}
+
 /// Composite-guard K (spec section 5): the exempt leg's deviation bound is `K*sigma*sqrt(t+top)`.
 /// Sized to have 0 false drops on genuine sweeps (E1/E3/E4 fixtures); a lone unconfirmed pump
 /// deviation trips it. Derived, not a bp constant.
@@ -1039,21 +1054,27 @@ where
             if !(mid > 0.0) || !mid.is_finite() {
                 return false;
             }
-            let mut others: Vec<f64> = entries
+            // Followers: (mid, age, weight = base weight x presence), weighted medians (as core's `lead_guard`).
+            let others: Vec<(f64, f64, f64)> = entries
                 .clone()
                 .zip(&legs)
                 .filter_map(|(o, l)| {
                     let (_, g, _, _) = (*l)?;
-                    (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && o.index.mid() > 0.0).then_some(o.index.mid())
+                    let w = o.base_weight * g;
+                    (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && w > 0.0 && w.is_finite() && o.index.mid() > 0.0)
+                        .then(|| (o.index.mid(), now.duration_since(o.last_update).as_f64(), w))
                 })
                 .collect();
             if others.is_empty() {
                 return false;
             }
-            others.sort_by(f64::total_cmp);
-            let med = others[others.len() / 2];
+            let med = guard_wmedian(others.iter().map(|x| (x.0, x.2)).collect());
+            let fol_age = guard_wmedian(others.iter().map(|x| (x.1, x.2)).collect());
+            // t = min(max(leader age, followers' median age), top): a fresh leader ahead of LAGGING followers keeps
+            // its exemption (the lead it is paid for), and quiet followers never widen the band past one lattice top.
+            let top = GUARD_LATTICE_MS / 1000.0;
             let age = now.duration_since(e.last_update).as_f64();
-            let bound = GUARD_K * kernel.sigma * (age + GUARD_LATTICE_MS / 1000.0).sqrt() * mid;
+            let bound = GUARD_K * kernel.sigma * (age.max(fol_age).min(top) + top).sqrt() * mid;
             (mid - med).abs() <= bound
         };
         entries.clone().filter(|e| e.exempt && guard_ok(*e)).map(|e| e as *const ProviderEntry).collect()
@@ -4363,6 +4384,32 @@ mod carry_hunts {
         let cap = Concentration::get().w_max(10.0 / 3.0);
         assert!(shares <= cap + 1e-9, "unconfirmed pump {shares} capped at w_max {cap}");
         assert!(shares < 30.0 / 35.0 - 1e-6, "exemption dropped: {shares} below the uncapped raw share");
+    }
+
+    /// Aligned with core's `lead_guard`: a fresh leader 5 bp ahead of followers that last quoted 2 s ago is a real lead
+    /// (t = max(leader, followers' median age) capped at the lattice top), so it keeps the exemption; bounding on the
+    /// leader's own age (0 s) dropped it exactly where its lead pays.
+    #[test]
+    fn guard_keeps_a_real_lead_over_lagging_followers() {
+        let now = coarse_now();
+        let k = Kernel { sigma: 1e-4, ..Kernel::ALT };
+        let top = |exempt: bool| {
+            let mut lead = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(exempt);
+            lead.ema_ipi_secs = 0.1;
+            lead.joined = None;
+            let mut all = vec![lead];
+            for _ in 0..5 {
+                let mut e = ProviderEntry::new_at(idx(100.0, 0), 1.0, coarse_now_backdated(2000)).with_mapped(true);
+                e.ema_ipi_secs = 5.0;
+                e.joined = None;
+                all.push(e);
+            }
+            compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0)
+        };
+        // 5 bp: past the old leader-age bound 3 sigma sqrt(0 + 2.048 s) = 4.3 bp, inside the aligned 6.0 bp.
+        let (on, off) = (top(true), top(false));
+        assert!(on > off + 1e-6, "real lead keeps its exemption: {on} vs capped {off}");
+        assert_eq!(guard_wmedian(vec![(3.0, 1.0), (1.0, 1.0), (2.0, 5.0)]), 2.0);
     }
 
     #[test]

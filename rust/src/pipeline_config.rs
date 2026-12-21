@@ -2844,6 +2844,10 @@ pub struct PerpLegsYml {
     /// holds. A deviation past the asset's `max_dev_bps` moves nothing.
     #[serde(default)]
     pub lead_lag: BTreeMap<String, PerpLeadYml>,
+    /// Ceiling on the LEAD-ONLY legs' combined share of an asset's lead blend while a class-eligible perp
+    /// is fresh (the incumbent keeps the rest), in (0, 0.5].
+    #[serde(default = "perp_lead_only_max_share")]
+    pub lead_only_max_share: f64,
     /// Venue agreement gate for every lead/lag move.
     #[serde(default)]
     pub agree: PerpAgreeYml,
@@ -2882,12 +2886,15 @@ pub struct PerpLegsYml {
 fn perp_twap_decay_floor() -> f64 {
     0.3
 }
+fn perp_lead_only_max_share() -> f64 {
+    0.2
+}
 fn perp_twap_decay_sigmas() -> f64 {
     0.0
 }
 
 /// One asset's lead/lag row (`perp_legs.lead_lag.<ASSET>`). Unset fields take the class value.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PerpLeadYml {
     /// In [0, 1]; 0 = off. Fit from a non-circular lead-lag test (perp vs perp-free spot).
     #[serde(default)]
@@ -2902,6 +2909,12 @@ pub struct PerpLeadYml {
     /// and by a second independent non-perp venue re-enters at once, not after `DEV_READMIT_MS`.
     #[serde(default)]
     pub confirmed_readmit: bool,
+    /// LEAD-ONLY venues of this asset (`cexs.exchanges` perp keys): their listing becomes a lead input while
+    /// `lambda > 0` even below the class size floors (volume, volume ratio, open interest); listing age and
+    /// spread still apply. A lead-only leg never enters the vector, its blend share is capped at
+    /// `perp_legs.lead_only_max_share`, and lead-only legs alone never widen the single-venue clamp.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_venues: Vec<String>,
 }
 
 /// LEAD reference: perps never agree in ABSOLUTE LEVEL, so the lead is the blended basis-adjusted perp
@@ -3149,6 +3162,7 @@ impl Default for PerpLegsYml {
             lead: BTreeMap::new(),
             lead_computed: BTreeMap::new(),
             lead_lag: BTreeMap::new(),
+            lead_only_max_share: perp_lead_only_max_share(),
             agree: PerpAgreeYml::default(),
             max_share: perp_max_share(),
             family_max_share: perp_family_max_share(),
@@ -3194,13 +3208,13 @@ impl PerpLegsYml {
             self.twap_decay_floor
         );
         for (v, f) in &self.lead {
-            anyhow::ensure!(self.venues.contains(v), "perp_legs.lead.{v}: not a perp_legs venue");
+            anyhow::ensure!(self.is_venue(v), "perp_legs.lead.{v}: not a perp_legs venue");
             anyhow::ensure!(fin(*f) && (0.5..=1.5).contains(f), "perp_legs.lead.{v} {f} outside [0.5, 1.5]");
         }
         for (a, m) in &self.lead_computed {
             anyhow::ensure!(!a.is_empty() && *a == a.to_ascii_uppercase(), "perp_legs.lead_computed.{a}: key must be an UPPERCASE asset");
             for (v, f) in m {
-                anyhow::ensure!(self.venues.contains(v), "perp_legs.lead_computed.{a}.{v}: not a perp_legs venue");
+                anyhow::ensure!(self.is_venue(v), "perp_legs.lead_computed.{a}.{v}: not a perp_legs venue");
                 anyhow::ensure!(fin(*f) && (0.5..=1.5).contains(f), "perp_legs.lead_computed.{a}.{v} {f} outside [0.5, 1.5]");
             }
         }
@@ -3213,7 +3227,12 @@ impl PerpLegsYml {
             if let Some(d) = r.max_dev_bps {
                 anyhow::ensure!(fin(d) && d > 0.0 && d <= b.reset_bps, "perp_legs.lead_lag.{a}.max_dev_bps {d} outside (0, reset_bps {}]", b.reset_bps);
             }
+            for (i, v) in r.lead_venues.iter().enumerate() {
+                anyhow::ensure!(!v.is_empty() && !r.lead_venues[..i].contains(v), "perp_legs.lead_lag.{a}.lead_venues: empty or repeated {v:?}");
+            }
         }
+        let s = self.lead_only_max_share;
+        anyhow::ensure!(fin(s) && s > 0.0 && s <= 0.5, "perp_legs.lead_only_max_share {s} outside (0, 0.5]");
         let g = &self.agree;
         anyhow::ensure!(fin(g.max_gap_sigmas) && g.max_gap_sigmas > 0.0, "perp_legs.agree.max_gap_sigmas must be > 0");
         anyhow::ensure!(g.lead_min_fresh >= 1, "perp_legs.agree.lead_min_fresh must be >= 1");
@@ -3258,8 +3277,9 @@ impl PerpLegsYml {
 
     /// The asset's lead row resolved: `(lambda, max_share, max_dev_bps)`; unlisted = `(0, class, class)`.
     pub fn lead_of(&self, asset: &str) -> (f64, f64, f64) {
-        let r = self.lead_lag.get(&asset.to_ascii_uppercase()).copied().unwrap_or_default();
-        (r.lambda, r.max_share.unwrap_or(self.max_share), r.max_dev_bps.unwrap_or(self.max_dev_bps))
+        self.lead_lag
+            .get(&asset.to_ascii_uppercase())
+            .map_or((0.0, self.max_share, self.max_dev_bps), |r| (r.lambda, r.max_share.unwrap_or(self.max_share), r.max_dev_bps.unwrap_or(self.max_dev_bps)))
     }
 
     /// The venue's lead factor (1 when unset).
@@ -3282,18 +3302,58 @@ impl PerpLegsYml {
         self.enabled || self.shadow
     }
 
-    /// A listed perp becomes a leg: a configured venue, and every floor met. An unknown fact
-    /// (no OI, no listing date, no spread, no spot median) is never eligible.
+    /// A listed perp becomes a leg: a class leg ([`Self::class_eligible`]) or a lead-only one
+    /// ([`Self::lead_only`]).
     pub fn eligible(&self, row: &crate::weights_schema::PerpMarket, spot_median_usd: Option<f64>, now_s: u64) -> bool {
+        self.class_eligible(row, spot_median_usd, now_s) || self.lead_only(row, now_s)
+    }
+
+    /// A configured venue, and every floor met. An unknown fact (no OI, no listing date, no spread,
+    /// no spot median) is never eligible.
+    pub fn class_eligible(&self, row: &crate::weights_schema::PerpMarket, spot_median_usd: Option<f64>, now_s: u64) -> bool {
         let e = &self.eligibility;
         let ok = |x: Option<f64>, pass: &dyn Fn(f64) -> bool| x.is_some_and(|x| x.is_finite() && pass(x));
         self.venues.iter().any(|v| v == &row.provider)
             && row.vol_usd.is_finite()
             && row.vol_usd >= e.min_vol_usd
             && ok(row.oi_usd, &|x| x >= e.min_oi_usd)
-            && ok(row.spread_bps, &|x| (0.0..=e.max_spread_bps).contains(&x))
-            && row.listed_at.is_some_and(|t| t <= now_s && (now_s - t) as f64 >= e.min_age_days * 86_400.0)
+            && self.listing_ok(row, now_s)
             && ok(spot_median_usd, &|m| m > 0.0 && row.vol_usd >= e.min_vol_ratio_to_spot_median * m)
+    }
+
+    /// LEAD-ONLY candidate: one of the asset's `lead_venues` with `lambda > 0`, a positive volume and the
+    /// class listing age and spread. The size floors are waived: the leg's blend share is capped and it
+    /// never enters the vector. A row that is also [`Self::class_eligible`] is a class leg.
+    pub fn lead_only(&self, row: &crate::weights_schema::PerpMarket, now_s: u64) -> bool {
+        self.lead_lag
+            .get(&asset_of(&row.pair).to_ascii_uppercase())
+            .is_some_and(|r| r.lambda > 0.0 && r.lead_venues.iter().any(|v| v == &row.provider))
+            && row.vol_usd.is_finite()
+            && row.vol_usd > 0.0
+            && self.listing_ok(row, now_s)
+    }
+
+    /// Listing age and quoted spread within the class floors.
+    fn listing_ok(&self, row: &crate::weights_schema::PerpMarket, now_s: u64) -> bool {
+        let e = &self.eligibility;
+        row.spread_bps.is_some_and(|x| x.is_finite() && (0.0..=e.max_spread_bps).contains(&x))
+            && row.listed_at.is_some_and(|t| t <= now_s && (now_s - t) as f64 >= e.min_age_days * 86_400.0)
+    }
+
+    /// `v` is a class venue or any asset's lead-only venue.
+    pub fn is_venue(&self, v: &str) -> bool {
+        self.venues.iter().any(|x| x == v) || self.lead_lag.values().any(|r| r.lead_venues.iter().any(|x| x == v))
+    }
+
+    /// Every perp venue to survey and subscribe: the class venues, then the lead-only ones, once each.
+    pub fn all_venues(&self) -> Vec<String> {
+        let mut out = self.venues.clone();
+        for v in self.lead_lag.values().flat_map(|r| &r.lead_venues) {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        out
     }
 
     /// The derived row for an eligible `row`: what a hand-written `parity_legs` entry would say.
@@ -3849,6 +3909,57 @@ mod tests {
         let mut lam = c;
         lam.lead_lag.get_mut("AAA").unwrap().lambda = 1.5;
         assert!(lam.validate().is_err());
+    }
+
+    /// Lead-only venues: below the size floors a listed perp of a `lead_venues` venue still leads (lambda > 0),
+    /// spread and listing age still apply, a class leg stays a class leg, and the venue counts as surveyed.
+    #[test]
+    fn perp_lead_only_venues() {
+        let y = "enabled: true\nvenues: [va, vb]\nlead_lag: {AAA: {lambda: 0.2, lead_venues: [vc, vb]}, BBB: {lambda: 0, lead_venues: [vc]}}\nagree: {venues: [va, vb]}\n";
+        let c: PerpLegsYml = serde_yml::from_str(y).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.lead_only_max_share, 0.2);
+        assert_eq!(c.all_venues(), ["va", "vb", "vc"]);
+        assert!(c.is_venue("vc") && !c.is_venue("vd"));
+        let now = 1_796_000_000u64;
+        let row = |venue: &str, pair: &str, vol: f64, oi: f64, spread: f64, age_d: u64| crate::weights_schema::PerpMarket {
+            provider: venue.into(),
+            pair: pair.into(),
+            vol_usd: vol,
+            oi_usd: Some(oi),
+            listed_at: Some(now - age_d * 86_400),
+            spread_bps: Some(spread),
+            funding_interval_h: Some(8.0),
+            next_funding_ms: Some(0),
+        };
+        let med = Some(1.0e6);
+        // Thin OKX-like row: below the volume and OI floors, tight spread: lead-only, not a class leg.
+        let thin = row("vc", "AAA/USDT", 4.4e6, 1.8e6, 1.2, 400);
+        assert!(!c.class_eligible(&thin, med, now) && c.lead_only(&thin, now) && c.eligible(&thin, med, now));
+        // A class venue below its floors, listed as lead-only for this asset (Bybit MON): lead-only.
+        let vb = row("vb", "AAA/USDT", 3.0e6, 4.7e6, 12.0, 400);
+        assert!(!c.class_eligible(&vb, med, now) && c.lead_only(&vb, now));
+        // Wide spread (Bitget MON, 25 bp) or a young listing: never.
+        assert!(!c.eligible(&row("vc", "AAA/USDT", 2.0e5, 1.0e6, 25.0, 400), med, now));
+        assert!(!c.eligible(&row("vc", "AAA/USDT", 4.4e6, 1.8e6, 1.2, 3), med, now));
+        // Lambda 0 or another asset: the venue is not lead-only there.
+        assert!(!c.lead_only(&row("vc", "BBB/USDT", 4.4e6, 1.8e6, 1.2, 400), now));
+        assert!(!c.lead_only(&row("vc", "CCC/USDT", 4.4e6, 1.8e6, 1.2, 400), now));
+        // A class-eligible row stays a class leg (the class path decides first).
+        let big = row("va", "AAA/USDT", 4.0e7, 5.0e6, 2.0, 400);
+        assert!(c.class_eligible(&big, med, now) && !c.lead_only(&big, now));
+        // A lead factor may name a lead-only venue; a repeated lead venue or a share outside (0, 0.5] is refused.
+        let mut f = c.clone();
+        f.lead.insert("vc".into(), 0.5);
+        f.validate().unwrap();
+        let mut rep = c.clone();
+        rep.lead_lag.get_mut("AAA").unwrap().lead_venues.push("vc".into());
+        assert!(rep.validate().is_err());
+        for s in [0.0, 0.51, f64::NAN] {
+            let mut x = c.clone();
+            x.lead_only_max_share = s;
+            assert!(x.validate().is_err(), "share {s}");
+        }
     }
 
     /// An old image (no `coalesce_ms` field) must keep booting on a config that carries it:

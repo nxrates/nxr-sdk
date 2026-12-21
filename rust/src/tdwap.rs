@@ -693,6 +693,10 @@ pub struct ProviderEntry {
     /// instead of `w_max(n)` while the composite guard is green. Set by core from the weights
     /// load only; brokers/injections never set it. Default `false`.
     pub exempt: bool,
+    /// Operator identity for the composite guard (core: its `operators.exchange`, hashed). A follower of the exempt
+    /// leg's own operator (a market variant or perp leg of the same exchange) shares its venue-wide faults and never
+    /// vouches for it. `0` = unnamed: fails closed (an unnamed exempt leg is never green, an unnamed leg never vouches).
+    pub operator: u64,
 }
 
 impl ProviderEntry {
@@ -720,6 +724,7 @@ impl ProviderEntry {
             reject_mid: 0.0,
             reject_accepted_at: now,
             exempt: false,
+            operator: 0,
         }
     }
 
@@ -736,6 +741,14 @@ impl ProviderEntry {
     #[must_use]
     pub const fn with_exempt(mut self, exempt: bool) -> Self {
         self.exempt = exempt;
+        self
+    }
+
+    /// Set the guard's operator identity (see [`Self::operator`]; `0` = unnamed).
+    #[inline]
+    #[must_use]
+    pub const fn with_operator(mut self, operator: u64) -> Self {
+        self.operator = operator;
         self
     }
 
@@ -1051,17 +1064,18 @@ where
     let green: Vec<*const ProviderEntry> = if entries.clone().any(|e| e.exempt) {
         let guard_ok = |e: &ProviderEntry| -> bool {
             let mid = e.index.mid();
-            if !(mid > 0.0) || !mid.is_finite() {
+            if !(mid > 0.0) || !mid.is_finite() || e.operator == 0 {
                 return false;
             }
-            // Followers: (mid, age, weight = base weight x presence), weighted medians (as core's `lead_guard`).
+            // Followers: (mid, age, weight = base weight x presence) of ANOTHER named operator, weighted medians (as
+            // core's `lead_guard`).
             let others: Vec<(f64, f64, f64)> = entries
                 .clone()
                 .zip(&legs)
                 .filter_map(|(o, l)| {
                     let (_, g, _, _) = (*l)?;
                     let w = o.base_weight * g;
-                    (!std::ptr::eq(o, e) && !o.injected && g > 0.0 && w > 0.0 && w.is_finite() && o.index.mid() > 0.0)
+                    (o.operator != 0 && o.operator != e.operator && !o.injected && g > 0.0 && w > 0.0 && w.is_finite() && o.index.mid() > 0.0)
                         .then(|| (o.index.mid(), now.duration_since(o.last_update).as_f64(), w))
                 })
                 .collect();
@@ -4345,11 +4359,11 @@ mod carry_hunts {
         // Spec D4/R4: top family exempt from w_max(n), held at w_abs.
         let now = coarse_now();
         let k = Kernel::ALT;
-        let mut big = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(true);
+        let mut big = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(true).with_operator(1);
         big.ema_ipi_secs = 0.1;
         big.joined = None;
-        let mut smalls: Vec<ProviderEntry> = (0..5).map(|_| {
-            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
+        let mut smalls: Vec<ProviderEntry> = (0..5).map(|i| {
+            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true).with_operator(2 + i);
             e.ema_ipi_secs = 0.1;
             e.joined = None;
             e
@@ -4370,12 +4384,12 @@ mod carry_hunts {
         let k = Kernel::ALT;
         // Base weight 30 vs five median legs: raw share 30/35 = 0.857; the cap's
         // clipped n_eff is (5+5)^2/(25+5) = 10/3, w_max(10/3) ~= 0.721.
-        let mut pump = ProviderEntry::new_at(idx(130.07, 0), 30.0, now).with_mapped(true).with_exempt(true);
+        let mut pump = ProviderEntry::new_at(idx(130.07, 0), 30.0, now).with_mapped(true).with_exempt(true).with_operator(1);
         pump.ema_ipi_secs = 0.1;
         pump.joined = None;
         let mut all = vec![pump];
-        for _ in 0..5 {
-            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true);
+        for i in 0..5 {
+            let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true).with_operator(2 + i);
             e.ema_ipi_secs = 0.1;
             e.joined = None;
             all.push(e);
@@ -4394,12 +4408,12 @@ mod carry_hunts {
         let now = coarse_now();
         let k = Kernel { sigma: 1e-4, ..Kernel::ALT };
         let top = |exempt: bool| {
-            let mut lead = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(exempt);
+            let mut lead = ProviderEntry::new_at(idx(100.05, 0), 10.0, now).with_mapped(true).with_exempt(exempt).with_operator(1);
             lead.ema_ipi_secs = 0.1;
             lead.joined = None;
             let mut all = vec![lead];
-            for _ in 0..5 {
-                let mut e = ProviderEntry::new_at(idx(100.0, 0), 1.0, coarse_now_backdated(2000)).with_mapped(true);
+            for i in 0..5 {
+                let mut e = ProviderEntry::new_at(idx(100.0, 0), 1.0, coarse_now_backdated(2000)).with_mapped(true).with_operator(2 + i);
                 e.ema_ipi_secs = 5.0;
                 e.joined = None;
                 all.push(e);
@@ -4410,6 +4424,38 @@ mod carry_hunts {
         let (on, off) = (top(true), top(false));
         assert!(on > off + 1e-6, "real lead keeps its exemption: {on} vs capped {off}");
         assert_eq!(guard_wmedian(vec![(3.0, 1.0), (1.0, 1.0), (2.0, 5.0)]), 2.0);
+    }
+
+    /// Sybil follower: the leader's own operator under another leg (spot + futures of one exchange) carries most of
+    /// the follower weight and quotes the pump with it. It never vouches: the exemption drops. An unnamed (operator 0)
+    /// leader is never green.
+    #[test]
+    fn guard_ignores_same_operator_followers() {
+        let now = coarse_now();
+        let k = Kernel::ALT;
+        let run = |exempt: bool, lead_op: u64, sib_op: u64| {
+            let mut pump = ProviderEntry::new_at(idx(130.07, 0), 30.0, now).with_mapped(true).with_exempt(exempt).with_operator(lead_op);
+            pump.ema_ipi_secs = 0.1;
+            pump.joined = None;
+            let mut sib = ProviderEntry::new_at(idx(130.07, 0), 6.0, now).with_mapped(true).with_operator(sib_op);
+            sib.ema_ipi_secs = 0.1;
+            sib.joined = None;
+            let mut all = vec![pump, sib];
+            for i in 0..5 {
+                let mut e = ProviderEntry::new_at(idx(100.05, 0), 1.0, now).with_mapped(true).with_operator(3 + i);
+                e.ema_ipi_secs = 0.1;
+                e.joined = None;
+                all.push(e);
+            }
+            compute_vwap_profiled_into(1, all.iter(), 10.0, k, now, None).map(|(_, p)| p.top_weight_share).unwrap_or(0.0)
+        };
+        let off = run(false, 1, 2);
+        let independent = run(true, 1, 2);
+        assert!(independent > off + 1e-6, "an independent heavy follower on the pump vouches: {independent} vs {off}");
+        let same = run(true, 1, 1);
+        assert!((same - off).abs() < 1e-12, "same-operator follower never vouches: {same} vs {off}");
+        let unnamed = run(true, 0, 2);
+        assert!((unnamed - off).abs() < 1e-12, "unnamed leader is never green: {unnamed} vs {off}");
     }
 
     #[test]

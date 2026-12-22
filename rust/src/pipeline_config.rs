@@ -3188,6 +3188,7 @@ impl PerpLegsYml {
         anyhow::ensure!(fin(b.max_stale_h) && b.max_stale_h > 0.0, "perp_legs.basis.max_stale_h must be > 0");
         anyhow::ensure!(fin(self.funding_freeze_s) && self.funding_freeze_s >= 0.0, "perp_legs.funding_freeze_s must be >= 0");
         anyhow::ensure!(fin(self.twap_decay_sigmas) && self.twap_decay_sigmas >= 0.0, "perp_legs.twap_decay_sigmas must be finite and >= 0");
+        anyhow::ensure!(fin(self.twap_decay_bps) && self.twap_decay_bps >= 0.0, "perp_legs.twap_decay_bps must be finite and >= 0");
         anyhow::ensure!(
             fin(self.twap_decay_floor) && (0.0..=1.0).contains(&self.twap_decay_floor),
             "perp_legs.twap_decay_floor {} outside [0, 1]",

@@ -581,7 +581,8 @@ pub struct ShockR3Yml {
     #[serde(default)]
     pub c_s: Option<f64>,
     /// Per-lane `c_s`, published lane id -> value (`{ETH-USDC: 2.0}`). A lane not named here keeps
-    /// [`Self::c_s`]. The consumer validates it at boot: every key an r3 lane, every value finite and >= 0.
+    /// [`Self::c_s`]. The consumer validates it at boot: every key an r3 lane, every value in 0..=4.
+    /// A lane written twice is not refused: the last value counts.
     /// ROLL ORDER: `deny_unknown_fields`, so a binary built before this key refuses it at boot. New image
     /// on the seat first, the key after; remove the key before the image goes back.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4918,6 +4919,16 @@ mod tests {
         let back: ShockR3Yml =
             serde_yml::from_str(&serde_yml::to_string(&r3).expect("serializes")).expect("parses back");
         assert_eq!(back.c_s_lane, r3.c_s_lane);
+    }
+
+    /// A lane written twice: the last value counts, silently. The whole key written twice: refused.
+    #[test]
+    fn shock_r3_c_s_lane_duplicate_keys() {
+        let parse = |vc: &str| serde_yml::from_str::<SignedQuotesYml>(&shock_r3_cfg(vc));
+        let twice = parse("shock_r3: {enabled: true, lanes: ['ETH-USDC'], c_s_lane: {ETH-USDC: 2.0, ETH-USDC: 3.0}}").expect("parses");
+        let r3 = twice.velocity_conf.expect("present").shock_r3.expect("block present");
+        assert_eq!(r3.c_s_lane, BTreeMap::from([("ETH-USDC".to_string(), 3.0)]));
+        assert!(parse("shock_r3: {enabled: true, lanes: ['ETH-USDC'], c_s_lane: {ETH-USDC: 2.0}, c_s_lane: {ETH-USDC: 3.0}}").is_err());
     }
 
     #[test]

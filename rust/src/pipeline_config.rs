@@ -580,6 +580,12 @@ pub struct ShockR3Yml {
     /// Shock per unit of move (1 = proportionate). Default 1.
     #[serde(default)]
     pub c_s: Option<f64>,
+    /// Per-lane `c_s`, published lane id -> value (`{ETH-USDC: 2.0}`). A lane not named here keeps
+    /// [`Self::c_s`]. The consumer validates it at boot: every key an r3 lane, every value finite and >= 0.
+    /// ROLL ORDER: `deny_unknown_fields`, so a binary built before this key refuses it at boot. New image
+    /// on the seat first, the key after; remove the key before the image goes back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub c_s_lane: BTreeMap<String, f64>,
     /// Decay half-life after the hold, seconds. Default 0.75.
     #[serde(default)]
     pub hl_s: Option<f64>,
@@ -4869,6 +4875,9 @@ mod tests {
         assert!(!r3.enabled, "enabled defaults false");
         assert!(r3.lanes.is_empty(), "lanes default empty");
         assert_eq!(r3.with_v2, None, "with_v2 absent = max");
+        assert!(r3.c_s_lane.is_empty(), "c_s_lane default empty");
+        let out = serde_yml::to_string(&r3).expect("serializes");
+        assert!(!out.contains("c_s_lane"), "an unset map is not written back: {out}");
     }
 
     #[test]
@@ -4895,6 +4904,20 @@ mod tests {
             Some(vec!["binance_futures".to_string(), "bybit_futures".to_string()])
         );
         assert_eq!(r3.with_v2.as_deref(), Some("replace"));
+    }
+
+    #[test]
+    fn shock_r3_c_s_lane_round_trip() {
+        let cfg: SignedQuotesYml = serde_yml::from_str(&shock_r3_cfg(
+            "shock_r3: {enabled: true, lanes: ['ETH-USDC', 'MON-USDC'], c_s: 1.0, c_s_lane: {ETH-USDC: 2.0}}",
+        ))
+        .expect("c_s_lane parses");
+        let r3 = cfg.velocity_conf.expect("present").shock_r3.expect("block present");
+        assert_eq!(r3.c_s, Some(1.0));
+        assert_eq!(r3.c_s_lane, BTreeMap::from([("ETH-USDC".to_string(), 2.0)]));
+        let back: ShockR3Yml =
+            serde_yml::from_str(&serde_yml::to_string(&r3).expect("serializes")).expect("parses back");
+        assert_eq!(back.c_s_lane, r3.c_s_lane);
     }
 
     #[test]

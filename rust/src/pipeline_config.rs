@@ -548,6 +548,45 @@ pub struct VelocityConfYml {
     /// Same roll order as above.
     #[serde(default)]
     pub lead_min_w_share: Option<f64>,
+    /// Fast-sigma confidence floor ([`FastSigmaYml`]). Absent or `mode: off` = byte-identical.
+    /// ROLL ORDER: `deny_unknown_fields`, so a binary built before this key refuses it at boot. New image
+    /// on the seat first, the key after; remove the key before the image goes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_sigma: Option<FastSigmaYml>,
+}
+
+/// `velocity_conf.fast_sigma`: signed confidence of at least `k * sigma * sqrt(horizon)`, sigma = the larger of
+/// the estimator's fast and slow realized vol (`hl_f_ms`, `hl_m_ms`) per sqrt(s).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastSigmaYml {
+    /// `off` (default), `log` (measured next to the signed value, no signed byte changes) or `sign`.
+    /// Quote it: a YAML 1.1 tool turns a bare `off` into `false`, which is refused here.
+    #[serde(default)]
+    pub mode: FastSigmaMode,
+    /// Published lane id -> its floor. Must be `velocity_conf.lanes`, checked by the consumer.
+    /// A lane not named here has no floor.
+    #[serde(default)]
+    pub lanes: BTreeMap<String, FastSigmaLaneYml>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FastSigmaMode {
+    #[default]
+    Off,
+    Log,
+    Sign,
+}
+
+/// One lane's floor. Both keys are required: no built-in value stands in for a measured one.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastSigmaLaneYml {
+    /// Width in sigmas over the horizon.
+    pub k: f64,
+    /// Time a mark stands before the next one lands, ms: the lane's MEASURED price-to-landed delay.
+    pub horizon_ms: f64,
 }
 
 /// `velocity_conf.shock_r3`: r3 instant shock, off by default. Own keys (`z_s`, `c_s`, `hl_s`,
@@ -4895,6 +4934,30 @@ mod tests {
             Some(vec!["binance_futures".to_string(), "bybit_futures".to_string()])
         );
         assert_eq!(r3.with_v2.as_deref(), Some("replace"));
+    }
+
+    #[test]
+    fn fast_sigma_modes_and_lanes_parse() {
+        let parse = |vc: &str| {
+            serde_yml::from_str::<SignedQuotesYml>(&shock_r3_cfg(vc)).map(|c| c.velocity_conf.expect("present").fast_sigma)
+        };
+        assert!(parse("enabled: true").expect("absent").is_none());
+        assert_eq!(parse("fast_sigma: {}").expect("empty").expect("block").mode, FastSigmaMode::Off, "off by default");
+        for (s, want) in [("off", FastSigmaMode::Off), ("log", FastSigmaMode::Log), ("sign", FastSigmaMode::Sign)] {
+            let c = parse(&format!("fast_sigma: {{mode: '{s}', lanes: {{ETH-USDC: {{k: 10, horizon_ms: 650}}}}}}"))
+                .expect("parses")
+                .expect("block");
+            assert_eq!((c.mode, c.lanes["ETH-USDC"]), (want, FastSigmaLaneYml { k: 10.0, horizon_ms: 650.0 }));
+        }
+        for bad in [
+            "fast_sigma: {mode: on}",
+            "fast_sigma: {mode: false}",
+            "fast_sigma: {bogus: 1}",
+            "fast_sigma: {lanes: {ETH-USDC: {k: 10}}}",
+            "fast_sigma: {lanes: {ETH-USDC: {horizon_ms: 650}}}",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} must be refused");
+        }
     }
 
     #[test]

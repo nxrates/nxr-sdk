@@ -46,7 +46,9 @@
 //!   the reference (on the long path, only the HOLDERS' median, so a heavy dark leg at the
 //!   old price cannot shield a frozen one); the carried leg keeps full presence within `carry.tol` of it and
 //!   loses it linearly to 0 at `carry.zero`, and stays out until its own next real
-//!   frame.
+//!   frame. For `carry.solo` seconds it is pushed out only by ejectors at least
+//!   `carry.zero` off it that outweigh it, or by two that sit closer to each other
+//!   than to it.
 //! - HOLDERS: such legs that are not carried and younger than `stale`. Only they
 //!   keep the leg on the long path (flat to 85% of `carry.secs`, then linear to 0,
 //!   with no diffusion growth meanwhile). Without them it is held for the short
@@ -581,17 +583,18 @@ pub struct CarryCfg {
     /// of the live peers' median, and loses it linearly to 0 at `zero`.
     pub tol: f64,
     pub zero: f64,
-    /// Divergence may only push a carried leg out when at least this many live peers
-    /// agree on the reference (`reject_min_providers`: the core's own median veto
-    /// needs as many); with fewer, only the time taper applies.
+    /// Fewest newer legs that form a reference or hold the leg; with fewer, only the
+    /// time taper applies.
     pub min_peers: usize,
     /// Seconds a carried leg may be held when NO reference exists (fewer than `min_peers` newer
     /// legs), whatever window the forwarder carried it for: the short window. Linear to 0.
     pub lone: f64,
+    /// Seconds a lighter newer leg on its own needs to push a carried leg out (0 = off). Fades like `lone`.
+    pub solo: f64,
 }
 
 impl CarryCfg {
-    pub const NONE: Self = Self { secs: 0.0, tol: 0.0, zero: 0.0, min_peers: 0, lone: 0.0 };
+    pub const NONE: Self = Self { secs: 0.0, tol: 0.0, zero: 0.0, min_peers: 0, lone: 0.0, solo: 0.0 };
 
     /// Presence factor for a leg `div` (fraction of mid) away from the live peers.
     #[inline]
@@ -606,8 +609,14 @@ impl CarryCfg {
         if peers {
             ((1.0 - tau / self.secs.max(f64::MIN_POSITIVE)) / (1.0 - CARRY_FLAT)).clamp(0.0, 1.0)
         } else {
-            (2.0 * (1.0 - tau / self.lone.max(f64::MIN_POSITIVE))).clamp(0.0, 1.0)
+            Self::fade(tau, self.lone)
         }
+    }
+
+    /// Flat to half of `window`, then linear to 0 at it.
+    #[inline]
+    fn fade(tau: f64, window: f64) -> f64 {
+        (2.0 * (1.0 - tau / window.max(f64::MIN_POSITIVE))).clamp(0.0, 1.0)
     }
 }
 
@@ -927,6 +936,19 @@ where
             .count()
             >= q.carry.min_peers.max(1)
     };
+    // Did the market leave a carried leg? Of the legs with a newer real frame, `zero` or more off it: they
+    // outweigh it, or two sit closer to each other than to it.
+    let outvoted = |q: &ProviderEntry| {
+        let mut far: Vec<(f64, f64)> = entries
+            .clone()
+            .filter(|e| !e.injected && e.last_update > q.last_update && kernel.age(e, now).is_some())
+            .map(|e| (e.index.mid() / q.index.mid() - 1.0, e.base_weight))
+            .filter(|x| x.0.abs() >= q.carry.zero)
+            .collect();
+        far.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        far.iter().map(|x| x.1).sum::<f64>() > q.base_weight
+            || far.windows(2).any(|w| w[1].0 - w[0].0 < w[0].0.abs().min(w[1].0.abs()))
+    };
     let weigh_raw = |e: &ProviderEntry| {
         let (reference, long) = if e.carried() {
             let long = holders(e);
@@ -935,6 +957,10 @@ where
             (None, false)
         };
         let div = reference.map_or(1.0, |m| e.carry.divergence((e.index.mid() - m).abs() / m.max(f64::MIN_POSITIVE)));
+        // Not outvoted: the leg keeps its `solo` window, whatever the dissenter says.
+        let t = now.duration_since(e.last_update).as_f64();
+        let solo = CarryCfg::fade(t, e.carry.solo);
+        let (div, long) = if div < 1.0 && solo > e.carry.time(t, long) * div && !outvoted(e) { (solo, true) } else { (div, long) };
         kernel.leg(e, now, s_ref, stale, long).map(|(tau, u, t_evict)| {
             let u = u * div;
             // A leg that was out (its last gap ran past its own eviction age)
@@ -3675,7 +3701,7 @@ mod carry_tests {
     fn shares(carry_secs: f64, secs: u64) -> (f64, ProviderEntry) {
         let t0 = Instant::now();
         let (mut a, mut b) = (leg(1.0, t0), leg(1.0, t0));
-        a.carry = CarryCfg { secs: carry_secs, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: carry_secs, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         for t in 1..=secs {
             let now = t0 + Duration::from_secs(t);
             b.update_at(idx(1.0, 0), now);
@@ -3703,12 +3729,54 @@ mod carry_tests {
         assert!(prev < 1e-6, "zero at the horizon: {prev}");
     }
 
+    /// Mark and shares `[carried, others..]`, `ms` after the last real frame of a book of weight `w`, heartbeats running;
+    /// the others `(mid, weight)` print just now.
+    fn carried_vs(ms: u64, w: f64, others: &[(f64, f64)]) -> (f64, Vec<f64>) {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(ms);
+        let mut q = leg(1.0, t0);
+        (q.base_weight, q.carry) = (w, CarryCfg { secs: 900.0, tol: 0.5e-4, zero: 2e-4, min_peers: 1, lone: 5.0, solo: 30.0 });
+        q.update_at(idx(1.0, FLAG_REAFFIRM | FLAG_CARRY), now);
+        let mut all = vec![q];
+        all.extend(others.iter().map(|&(m, w)| {
+            let mut e = leg(m, now);
+            e.base_weight = w;
+            e
+        }));
+        let mut sink = Vec::new();
+        let (i, _) = compute_vwap_profiled_into(1, all.iter(), 10.0, Kernel::PEGGED, now, Some(&mut sink)).unwrap();
+        (i.mid(), sink.iter().map(|x| x.share).collect())
+    }
+
+    /// Lighter newer legs that do not corroborate each other leave the carried leg its `solo` window.
+    #[test]
+    fn a_carried_leg_keeps_its_solo_window_against_uncorroborated_legs() {
+        for ms in [600, 5_000, 15_000] {
+            for others in [&[(1.001, 0.05)][..], &[(1.001, 0.05), (0.999, 0.03)]] {
+                let (_, share) = carried_vs(ms, 0.9, others);
+                assert!(share[0] > 0.85, "{ms} ms {others:?}: {share:?}");
+            }
+        }
+    }
+
+    /// Corroborated or heavier newer legs replace it at once, a single lighter one at the end of the window. A leg
+    /// that agrees holds it.
+    #[test]
+    fn a_carried_leg_yields_to_corroborated_or_heavier_legs_or_at_the_window_end() {
+        for others in [&[(0.99, 0.05), (0.99005, 0.03)][..], &[(0.99, 0.05), (0.9897, 0.03)]] {
+            assert!(carried_vs(600, 0.9, others).1[0] < 1e-9, "{others:?}");
+        }
+        assert!(carried_vs(600, 0.3, &[(0.99, 0.7)]).1[0] < 1e-9, "outweighed");
+        assert!(carried_vs(30_000, 0.9, &[(0.99, 0.05)]).1[0] < 1e-9, "window over");
+        assert!(carried_vs(100_000, 0.9, &[(1.00001, 0.05)]).1[0] > 0.9, "agrees");
+    }
+
     /// Carry frames never refresh `last_update`: the leg's age is the real age.
     #[test]
     fn carry_frames_keep_the_real_frame_time() {
         let t0 = Instant::now();
         let mut a = leg(1.0, t0);
-        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         let t = t0 + Duration::from_secs(30);
         a.update_at(idx(1.0, FLAG_REAFFIRM | FLAG_CARRY), t);
         assert_eq!(a.last_update, t0);
@@ -3736,7 +3804,7 @@ mod carry_tests {
     fn a_leg_evicted_at_the_horizon_stays_gone_after_the_carry_stops() {
         let t0 = Instant::now();
         let (mut a, mut b) = (leg(1.0, t0), leg(1.0, t0));
-        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         let mut prev = f64::MAX;
         for t in 1..=120u64 {
             let now = t0 + Duration::from_secs(t);
@@ -3761,7 +3829,7 @@ mod carry_tests {
     fn a_carried_legs_presence_decays_with_the_taper() {
         let t0 = Instant::now();
         let mut a = leg(1.0, t0);
-        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         let now = t0 + Duration::from_secs(54);
         let b = leg(1.0, now);
         a.update_at(idx(1.0, FLAG_REAFFIRM | FLAG_CARRY), now);
@@ -3776,7 +3844,7 @@ mod carry_tests {
     fn a_calm_carried_leg_keeps_its_share_across_a_long_gap() {
         let t0 = Instant::now();
         let (mut a, mut b) = (leg(1.0, t0), leg(1.0, t0));
-        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         let mut first = None;
         for t in 1..=45u64 {
             let now = t0 + Duration::from_secs(t);
@@ -3828,7 +3896,7 @@ mod carry_tests {
         }
     }
 
-    const CFG3: CarryCfg = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 2, lone: 5.0 };
+    const CFG3: CarryCfg = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 30.0 };
 
     fn leg_w(mid: f64, t: Instant, w: f64) -> ProviderEntry {
         let mut e = leg(mid, t);
@@ -3842,24 +3910,22 @@ mod carry_tests {
         ((m.bid + m.ask) / 2.0, sink.iter().map(|s| s.share).collect(), p.n_eff)
     }
 
-    /// One thin live peer is no consensus: it cannot judge (or eject) a big carried leg, which
-    /// is held for the short lone window only. No sudden push-out: its share only falls.
+    /// One thin live peer is no consensus: a big carried leg keeps its `solo` window against it, then leaves. No sudden
+    /// push-out: its share only falls.
     #[test]
-    fn a_single_thin_peer_cannot_eject_a_big_carried_leg_but_the_lone_window_applies() {
+    fn a_single_thin_peer_replaces_a_big_carried_leg_only_at_the_end_of_the_solo_window() {
         let t0 = Instant::now();
         let (mut big, mut thin) = (leg_w(1.0, t0, 0.9), leg_w(1.0, t0, 0.1));
         big.carry = CFG3;
         let mut prev = f64::MAX;
-        for t in 1..=12u64 {
+        for t in 1..=32u64 {
             let now = t0 + Duration::from_secs(t);
             big.update_at(idx(1.0, FLAG_REAFFIRM | FLAG_CARRY), now);
             thin.update_at(idx(if t >= 5 { 1.0005 } else { 1.0 }, 0), now);
             let share = blend(&[&big, &thin], now).1[0];
             assert!(share <= prev + 1e-9, "t {t}: share rose {prev} -> {share}");
             prev = share;
-            if t >= 5 {
-                assert!(share < 1e-9, "t {t}: held past the lone window: {share}");
-            }
+            assert!(if t < 15 { share > 0.85 } else { t < 30 || share < 1e-9 }, "t {t}: {share}");
         }
     }
 
@@ -3914,7 +3980,7 @@ mod carry_tests {
     fn the_cadence_ema_follows_confirmations_not_real_frames() {
         let t0 = Instant::now();
         let (mut a, mut b) = (leg(1.0, t0), leg(1.0, t0));
-        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0 };
+        a.carry = CarryCfg { secs: 60.0, tol: 0.00005, zero: 0.0002, min_peers: 1, lone: 5.0, solo: 0.0 };
         a.ema_ipi_secs = 48.0;
         let (mut lo, mut hi) = (1.0f64, 0.0f64);
         for ms in (0..=200_000u64).step_by(250) {
@@ -3959,7 +4025,7 @@ mod carry_hunts {
     use super::*;
     use crate::shard::{FLAG_CARRY, FLAG_REAFFIRM};
     const C: u8 = FLAG_REAFFIRM | FLAG_CARRY;
-    const CFG: CarryCfg = CarryCfg { secs: 60.0, tol: 0.5e-4, zero: 2e-4, min_peers: 2, lone: 5.0 };
+    const CFG: CarryCfg = CarryCfg { secs: 60.0, tol: 0.5e-4, zero: 2e-4, min_peers: 1, lone: 5.0, solo: 30.0 };
 
     fn idx(mid: f64, flags: u8) -> Index {
         let mut i = Index::new(1, mid - 0.00005, mid + 0.00005, 0, 1_000, 1_000, 1, 1, 1, 0);
@@ -3981,8 +4047,8 @@ mod carry_hunts {
         Instant::now() + Duration::from_secs(100)
     }
 
-    /// Frozen leg + ONE live venue that jumps 20 bp 0.5 s after the leg's last real frame (fewer
-    /// than `min_peers`), carried for `carry_ms`. Returns `(seconds the leg is still in the
+    /// Frozen leg + ONE live venue that jumps 20 bp 0.5 s after the leg's last real frame, carried
+    /// for `carry_ms`. Returns `(seconds the leg is still in the
     /// blend, seconds above 10 bp of bias)`.
     fn two_venue(w0: f64, carry_ms: u64, third_dark: bool) -> (f64, f64) {
         let t0 = t0();
@@ -4012,17 +4078,17 @@ mod carry_hunts {
         (last_in, o10)
     }
 
-    /// N1: a lone live venue (below `min_peers`, even with a dark third listed) cannot hold a
-    /// frozen leg past the lone window, whatever the forwarder carried it for.
+    /// N1: a frozen leg leaves a lone live venue that jumped by the end of the `solo` window, a dark third listed or
+    /// not, whatever the forwarder carried it for.
     #[test]
-    fn n1_a_lone_live_venue_cannot_hold_a_frozen_leg_past_the_lone_window() {
+    fn n1_a_frozen_leg_leaves_a_lone_live_venue_by_the_end_of_the_solo_window() {
         for w0 in [0.5, 0.69, 0.87] {
             // Carries for 5 s, or for the forwarder's full 60 s window (a Bybit-style duplicate
-            // snapshot made it pick the long one): the core holds the leg for the lone window only.
+            // snapshot made it pick the long one): the core holds the leg for the solo window only.
             for carry_ms in [5_000u64, 60_000] {
                 for dark in [false, true] {
                     let (last_in, o10) = two_venue(w0, carry_ms, dark);
-                    assert!(last_in <= 5.6 && o10 <= 5.0, "w0 {w0} carry {carry_ms} dark {dark}: in until {last_in}s, >10bp {o10}s");
+                    assert!(last_in <= CFG.solo && o10 <= CFG.solo, "w0 {w0} carry {carry_ms} dark {dark}: in until {last_in}s, >10bp {o10}s");
                 }
             }
         }
@@ -4070,7 +4136,7 @@ mod carry_hunts {
     /// N4: calm carried leg against a 1 s peer sampled every 100 ms: no sawtooth.
     #[test]
     fn n4_no_sawtooth_between_peer_frames() {
-        let cfg = CarryCfg { secs: 60.0, tol: 2e-4, zero: 5e-4, min_peers: 1, lone: 5.0 };
+        let cfg = CarryCfg { secs: 60.0, tol: 2e-4, zero: 5e-4, min_peers: 1, lone: 5.0, solo: 0.0 };
         let t0 = t0();
         let (mut a, mut b) = (leg(1.0, t0, 1.0), leg(1.0, t0, 1.0));
         a.carry = cfg;
@@ -4163,10 +4229,8 @@ mod carry_hunts {
                         }
                     }
                 }
-                // Dark (mode 0) it still counts as a holder until `stale` (10 s) passes; carried
-                // (mode 1) it never holds: the lone window.
-                let bound = if mode == 0 { 10.3 } else { 5.6 };
-                assert!(last_in <= bound && o10 <= bound, "mode {mode} w0 {w0} wd {wd}: in until {last_in}s, >10bp {o10}s");
+                // One lighter live venue: the solo window, whatever d does.
+                assert!(last_in <= CFG.solo && o10 <= CFG.solo, "mode {mode} w0 {w0} wd {wd}: in until {last_in}s, >10bp {o10}s");
             }
         }
     }

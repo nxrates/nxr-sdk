@@ -1,0 +1,10 @@
+# path count class(own|keyed|test) reason. Checked by nx-rates `crypto/tests/egress_guard.rs`, which pins this repo.
+# This SDK talks to the NXR API only; a client for anything else does not belong here.
+python/examples/fetch_demo.py 2 own NXR API demo
+python/examples/plan_aware.py 1 own NXR API demo
+python/python/nxr_sdk/ergo.py 2 own NXR API client
+python/src/http.rs 2 own NXR API client (the import and its builder)
+python/tests/test_ergo.py 10 test mocked responses, no network
+rust/examples/fetch_demo.rs 1 own NXR API demo
+rust/src/client.rs 2 own NXR API client
+rust/src/ws_client.rs 2 own NXR stream (the import and the connect)
